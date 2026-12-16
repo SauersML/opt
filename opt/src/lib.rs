@@ -19430,6 +19430,240 @@ mod tests {
         );
     }
 
+    impl<F> OperatorObjective for BandedSecondOrder<F>
+    where
+        F: FnMut(&Array1<f64>) -> (f64, Array1<f64>, Array2<f64>),
+    {
+        fn eval_value_grad_op(
+            &mut self,
+            x: &Array1<f64>,
+        ) -> Result<OperatorSample, ObjectiveEvalError> {
+            let (f, g, h) = (self.inner)(x);
+            Ok(OperatorSample {
+                value: f,
+                gradient: g,
+                hessian: HessianValue::Dense(h),
+            })
+        }
+    }
+
+    /// A Gaussian well at `x = 1` below a plateau the objective steps up to at
+    /// `x = 6`: `V = 1 + tanh(x − 6) − exp(−½(x − 1)²)`. Far out on the plateau
+    /// `V = 2`, and the gradient and the curvature round to zero.
+    fn well_below_a_plateau(x: &Array1<f64>) -> (f64, Array1<f64>, Array2<f64>) {
+        let u = x[0] - 1.0;
+        let well = (-0.5 * u * u).exp();
+        let step = (x[0] - 6.0).tanh();
+        let slope = 1.0 - step * step;
+        (
+            1.0 + step - well,
+            array![u * well + slope],
+            array![[(1.0 - u * u) * well - 2.0 * step * slope]],
+        )
+    }
+
+    /// Records every step the ratio test decided, with its verdict.
+    struct DecisionLog(Arc<Mutex<Vec<(bool, StepInfo)>>>);
+    impl OptimizerObserver for DecisionLog {
+        fn on_step_accepted(&mut self, info: &StepInfo) {
+            self.0
+                .lock()
+                .expect("decision log")
+                .push((true, info.clone()));
+        }
+        fn on_step_rejected(&mut self, info: &StepInfo) {
+            self.0
+                .lock()
+                .expect("decision log")
+                .push((false, info.clone()));
+        }
+    }
+
+    /// ARC on `[−5, 60]` with a cubic regularization far below the curvature,
+    /// so a step along negative curvature runs to the bound.
+    fn arc_with_decisions<F>(
+        objective: BandedSecondOrder<F>,
+        x0: f64,
+        tolerance: f64,
+    ) -> (Solution, Vec<(bool, StepInfo)>)
+    where
+        F: FnMut(&Array1<f64>) -> (f64, Array1<f64>, Array2<f64>),
+    {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let solution = super::Arc::new(array![x0], objective)
+            .with_bounds(Bounds::new(array![-5.0], array![60.0], 1e-9).unwrap())
+            .with_initial_regularization(1e-8)
+            .with_tolerance(tol(tolerance))
+            .with_max_iterations(iters(100))
+            .with_observer(DecisionLog(Arc::clone(&log)))
+            .run()
+            .expect("ARC ends on a stationary point");
+        let decisions = log.lock().expect("decision log").clone();
+        (solution, decisions)
+    }
+
+    /// The matrix-free trust region on `[−5, 60]` with a first radius that
+    /// spans the box.
+    fn matrix_free_with_decisions<F>(
+        objective: BandedSecondOrder<F>,
+        x0: f64,
+        tolerance: f64,
+    ) -> (Solution, Vec<(bool, StepInfo)>)
+    where
+        F: FnMut(&Array1<f64>) -> (f64, Array1<f64>, Array2<f64>),
+    {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let solution = MatrixFreeTrustRegion::new(array![x0], objective)
+            .with_bounds(Bounds::new(array![-5.0], array![60.0], 1e-9).unwrap())
+            .with_initial_trust_radius(100.0)
+            .with_tolerance(tol(tolerance))
+            .with_max_iterations(iters(100))
+            .with_observer(DecisionLog(Arc::clone(&log)))
+            .run()
+            .expect("the trust region ends on a stationary point");
+        let decisions = log.lock().expect("decision log").clone();
+        (solution, decisions)
+    }
+
+    /// The run ended in the well, and it got there from the incumbent: its
+    /// first trial was on the plateau and the ratio test rejected it.
+    fn assert_the_plateau_was_left_for_the_well(
+        solution: &Solution,
+        decisions: &[(bool, StepInfo)],
+    ) {
+        assert!(
+            (solution.final_point[0] - 1.0).abs() < 1e-3 && solution.final_value < -0.99,
+            "the run must end in the well at x = 1; it ended at x = {} with V = {} ({})",
+            solution.final_point[0],
+            solution.final_value,
+            solution.termination
+        );
+        assert!(
+            matches!(
+                solution.termination,
+                TerminationReason::GradientTolerance { .. }
+                    | TerminationReason::NewtonDecrementCertified { .. }
+            ),
+            "the well must be certified; got {}",
+            solution.termination
+        );
+        let (accepted, first) = decisions.first().expect("a decided step");
+        assert!(
+            !accepted && first.actual_decrease < -2.0,
+            "the first trial must be the plateau, rejected: accepted={accepted}, {first:?}"
+        );
+    }
+
+    /// From `x₀ = −0.5`, on the well's concave shoulder, the first step
+    /// overshoots the well and lands on the plateau at the bound. That trial is
+    /// stationary and `2.3` above the incumbent. ARC used to return it as
+    /// converged before the ratio test compared the two values.
+    #[test]
+    fn arc_does_not_converge_on_a_stationary_trial_above_the_incumbent() {
+        let (solution, decisions) = arc_with_decisions(
+            BandedSecondOrder {
+                inner: well_below_a_plateau,
+                bands: None,
+            },
+            -0.5,
+            1e-6,
+        );
+        assert_the_plateau_was_left_for_the_well(&solution, &decisions);
+    }
+
+    /// The same run on samples that state their rounding bands, where the
+    /// decrement verdict and not the gradient tolerance certifies.
+    #[test]
+    fn arc_does_not_converge_on_a_certified_trial_above_the_incumbent() {
+        let (solution, decisions) = arc_with_decisions(
+            BandedSecondOrder {
+                inner: well_below_a_plateau,
+                bands: Some(uniform_bands(1e-12, 1e-16, 1e-14)),
+            },
+            -0.5,
+            1e-6,
+        );
+        assert_the_plateau_was_left_for_the_well(&solution, &decisions);
+    }
+
+    /// The matrix-free trust region takes the same first step onto the plateau.
+    #[test]
+    fn matrix_free_does_not_converge_on_a_stationary_trial_above_the_incumbent() {
+        let (solution, decisions) = matrix_free_with_decisions(
+            BandedSecondOrder {
+                inner: well_below_a_plateau,
+                bands: None,
+            },
+            -0.5,
+            1e-6,
+        );
+        assert_the_plateau_was_left_for_the_well(&solution, &decisions);
+    }
+
+    /// The run returned its first trial, the minimum at `0`, without asking the
+    /// ratio test, although that trial's value was read above the start's.
+    fn assert_the_minimum_read_high_was_returned(
+        solution: &Solution,
+        decisions: &[(bool, StepInfo)],
+        start_value: f64,
+    ) {
+        assert!(
+            solution.final_value > start_value,
+            "fixture precondition: the minimum is read above the start: {} against {start_value}",
+            solution.final_value
+        );
+        assert!(
+            solution.final_point[0].abs() < 1e-9
+                && solution.iterations == 1
+                && decisions.is_empty(),
+            "the first trial must be returned: x = {}, iterations = {}, decisions = {decisions:?} ({})",
+            solution.final_point[0],
+            solution.iterations,
+            solution.termination
+        );
+    }
+
+    /// A step from `x₀ = 1.9·√band_f` onto the minimum of `½x²` decreases the
+    /// objective by `1.8·band_f`. Each value is wrong by `band_f`, the start's
+    /// downwards and the minimum's upwards, so the step is read as an increase
+    /// of `0.2·band_f`. Two such errors explain it, and the stationary trial is
+    /// returned at once. Unbanded samples are judged at the numerical floor of
+    /// the objective, banded ones at their stated band.
+    #[test]
+    fn a_stationary_trial_read_higher_within_the_band_is_returned_at_once() {
+        let numerical_floor = super::ARC_NUMERICAL_CONV_FACTOR * f64::EPSILON;
+        for (band_f, bands) in [
+            (numerical_floor, None),
+            (1e-12, Some(uniform_bands(1e-12, 1e-18, 1e-15))),
+        ] {
+            let x0 = 1.9 * band_f.sqrt();
+            let mut objective = basin_offset_quadratic(band_f, band_f.sqrt());
+            let start_value = objective(&array![x0]).0;
+            let (solution, decisions) = arc_with_decisions(
+                BandedSecondOrder {
+                    inner: objective,
+                    bands,
+                },
+                x0,
+                1e-9,
+            );
+            assert_the_minimum_read_high_was_returned(&solution, &decisions, start_value);
+        }
+
+        let x0 = 1.9 * numerical_floor.sqrt();
+        let mut objective = basin_offset_quadratic(numerical_floor, numerical_floor.sqrt());
+        let start_value = objective(&array![x0]).0;
+        let (solution, decisions) = matrix_free_with_decisions(
+            BandedSecondOrder {
+                inner: objective,
+                bands: None,
+            },
+            x0,
+            1e-9,
+        );
+        assert_the_minimum_read_high_was_returned(&solution, &decisions, start_value);
+    }
+
     #[test]
     fn run_report_max_iterations_status() {
         let x0 = array![10.0, 10.0]; // far from the optimum
