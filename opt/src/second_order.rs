@@ -174,11 +174,11 @@ fn shifted_newton_predicted_decrease(
 /// within `objective_resolution` cannot resolve over steps up to `alpha_max` along
 /// its eigenvector: `2·objective_resolution / α_max²`.
 ///
-/// A curvature `λ < 0` at or under it predicts at most `½|λ|·α_max² ≤
+/// A curvature `λ < 0` at or under it predicts, by itself, at most `½|λ|·α_max² ≤
 /// objective_resolution` of decrease at the largest step, which the criterion cannot
-/// represent ([`negative_curvature_claim`]). It is the one number both a verdict on
-/// a single claim and a definiteness test shifted to the criterion's resolution
-/// read.
+/// represent. A definiteness test shifted to the criterion's resolution reads it. A
+/// single claim also counts the slope along its direction
+/// ([`negative_curvature_claim`]).
 ///
 /// `None` when `alpha_max` is not a finite positive step or `objective_resolution`
 /// is not a finite positive resolution.
@@ -194,60 +194,72 @@ pub fn unresolvable_curvature_magnitude(alpha_max: f64, objective_resolution: f6
     Some(2.0 * objective_resolution / (alpha_max * alpha_max))
 }
 
-/// What a criterion can say about a claim of negative curvature at a stationary
-/// point ([`negative_curvature_claim`]).
+/// What a criterion can say about a claim of negative curvature at a point
+/// ([`negative_curvature_claim`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NegativeCurvatureClaim {
     /// The claim predicts a decrease the criterion can represent. Steps from
     /// `alpha_max` down to `alpha_min`, where the prediction reaches the resolution,
     /// are its whole falsifiable range.
     Resolvable { alpha_min: f64 },
-    /// The largest decrease the claim predicts, `predicted_at_largest = ½|λ_min|·α_max²`,
-    /// is at or below the criterion's resolution. No allowed step can produce a
-    /// decrease the criterion represents, so the criterion can neither confirm nor
-    /// falsify the claim, and a curvature it cannot resolve cannot refuse the point.
+    /// The decrease the claim predicts at `alpha_max` is at or below the criterion's
+    /// resolution. No allowed step can produce a decrease the criterion represents, so
+    /// the criterion can neither confirm nor falsify the claim, and a curvature it
+    /// cannot resolve cannot refuse the point.
     Unresolvable { predicted_at_largest: f64 },
 }
 
-/// Whether a negative eigenvalue `lambda_min` of a criterion Hessian at a
-/// stationary point is resolvable by the criterion, over steps up to `alpha_max`
-/// along its eigenvector.
+/// Whether a negative eigenvalue `lambda_min` of a criterion Hessian is resolvable by
+/// the criterion, over steps up to `alpha_max` to one side along its eigenvector `v`.
 ///
-/// Along the eigenvector the quadratic model of the claim is
-/// `V(x ± αv) − V(x) ≈ ½λ_min α²`, so it predicts a decrease of at most
-/// `½|λ_min|α_max²`. A criterion known only to within `objective_resolution` can
-/// represent that decrease only when it is larger:
+/// `fall` is the decrease per unit step that the gradient gives on that side, `-g·v`:
+/// positive on the side the criterion falls to, negative on the other. No point is
+/// stationary to the last bit, and what is left of the gradient can predict more than
+/// the curvature does. The quadratic model predicts the decrease
 ///
 /// ```text
-///     resolvable  ⟺  ½|λ_min|·α_max² > objective_resolution
-///                 ⟺  |λ_min| > unresolvable_curvature_magnitude(α_max, objective_resolution),
-///     α_min = √(2·objective_resolution / |λ_min|)  (< α_max when resolvable).
+///     d(α) = fall·α + ½|λ_min|·α²,
+///     resolvable  ⟺  d(α_max) > objective_resolution,
+///     d(α_min) = objective_resolution  (α_min < α_max when resolvable).
 /// ```
 ///
 /// This is a statement about the criterion, not the matrix: the matrix's own
 /// error enters its verdict through [`certificate_curvature_shift`].
 ///
-/// `None` when `lambda_min` is not a finite negative number, `alpha_max` is not a
-/// finite positive step, or `objective_resolution` is not a finite positive
-/// resolution.
+/// `None` when `lambda_min` is not a finite negative number, `fall` is not finite,
+/// `alpha_max` is not a finite positive step, or `objective_resolution` is not a
+/// finite positive resolution.
 #[must_use]
 pub fn negative_curvature_claim(
     lambda_min: f64,
+    fall: f64,
     alpha_max: f64,
     objective_resolution: f64,
 ) -> Option<NegativeCurvatureClaim> {
-    if !(lambda_min.is_finite() && lambda_min < 0.0) {
+    let positive = |value: f64| value.is_finite() && value > 0.0;
+    if !(positive(-lambda_min)
+        && fall.is_finite()
+        && positive(alpha_max)
+        && positive(objective_resolution))
+    {
         return None;
     }
-    let unresolvable = unresolvable_curvature_magnitude(alpha_max, objective_resolution)?;
-    if lambda_min.abs() <= unresolvable {
+    let curvature = lambda_min.abs();
+    let predicted_at_largest = (fall + 0.5 * curvature * alpha_max) * alpha_max;
+    if predicted_at_largest <= objective_resolution {
         return Some(NegativeCurvatureClaim::Unresolvable {
-            predicted_at_largest: 0.5 * lambda_min.abs() * alpha_max * alpha_max,
+            predicted_at_largest,
         });
     }
-    Some(NegativeCurvatureClaim::Resolvable {
-        alpha_min: (2.0 * objective_resolution / lambda_min.abs()).sqrt(),
-    })
+    // The positive root of `d(α) = objective_resolution`, in the form that adds two
+    // numbers of one sign.
+    let root = fall.hypot((2.0 * curvature * objective_resolution).sqrt());
+    let alpha_min = if fall > 0.0 {
+        2.0 * objective_resolution / (root + fall)
+    } else {
+        (root - fall) / curvature
+    };
+    Some(NegativeCurvatureClaim::Resolvable { alpha_min })
 }
 
 /// The largest `α ≥ 0` keeping `point + α·ray` inside the box `[lower, upper]`.
@@ -349,13 +361,13 @@ pub enum NegativeCurvatureVerdict {
         /// Whether the step reached the box along the ray.
         on_box_face: bool,
     },
-    /// Every evaluable step in the claim's whole falsifiable range, both signs,
-    /// failed to lower the objective past its resolution.
+    /// Every evaluable step in the claim's whole falsifiable range failed to lower the
+    /// objective past its resolution.
     Contradicted {
         lambda_min: f64,
         probed: usize,
         smallest_step: f64,
-        /// `½|λ_min|·α_min²`, the claim's prediction at the smallest step.
+        /// The claim's prediction at the smallest step.
         predicted_at_smallest: f64,
         best_seen_cost: f64,
         /// The decrease floor the trials had to clear.
@@ -374,18 +386,21 @@ pub enum NegativeCurvatureVerdict {
 /// against the objective itself.
 ///
 /// Along the unit eigenvector `v` of the most negative eigenvalue `λ_min` of the
-/// reduced Hessian, the quadratic model predicts `V(x ± αv) − V(x) ≈ ½λ_min α²`.
+/// reduced Hessian, the quadratic model predicts `V(x ± αv) − V(x) ≈ ±α·g·v + ½λ_min α²`.
 /// The decrease floor is the objective's resolution, but never below the
 /// arithmetic's `16ε·max(|V|, 1)`: a decrease under it is not a decrease under any
-/// reading. The claim predicts something the objective can represent only while
-/// `½|λ_min|α² > floor`, so its falsifiable range runs from `largest_step` down to
-/// `α_min = √(2·floor/|λ_min|)` ([`negative_curvature_claim`]); an empty range is
-/// [`NegativeCurvatureVerdict::Unresolvable`] before any evaluation.
+/// reading. On each side the claim predicts something the objective can represent
+/// only from a step `α_min` on ([`negative_curvature_claim`]), so its falsifiable
+/// range runs from `largest_step` down to there. Where both ranges are empty the
+/// verdict is [`NegativeCurvatureVerdict::Unresolvable`] before any evaluation.
+///
+/// A trial is projected onto the box, so a component of `v` that a bound blocks at the
+/// point is left out of that side's direction, and of its slope.
 ///
 /// The ladder halves from `largest_step` to `α_min` (or to `ε`, where halving
-/// stops moving the point), first with the sign that makes the linear term
-/// non-positive, then the other, each trial projected onto the box. The first
-/// trial that clears the floor confirms the saddle. A confirmed step is then
+/// stops moving the point), first on the side the gradient falls to, then on the
+/// other, each trial projected onto the box. The first trial that clears the floor
+/// confirms the saddle. A confirmed step is then
 /// doubled while the objective keeps improving past the floor, up to the box
 /// intersection along the ray: the model has no interior minimizer along negative
 /// curvature, so the step length has to come from the objective and the box. The
@@ -449,11 +464,22 @@ pub fn adjudicate_negative_curvature<E>(
         return Verdict::Declined(NegativeCurvatureDecline::UnusableDirection { lambda_min, norm });
     }
     let direction = query.basis.dot(&sub_direction.mapv(|value| value / norm));
-    let primary_sign = if query.gradient.dot(&direction) > 0.0 {
-        -1.0
-    } else {
-        1.0
+    // Each side's direction, without what a bound blocks, and the slope it falls with.
+    let blocked = |i: usize, step: f64| {
+        (step > 0.0 && query.upper.get(i).is_some_and(|&bound| point[i] >= bound))
+            || (step < 0.0 && query.lower.get(i).is_some_and(|&bound| point[i] <= bound))
     };
+    let mut sides = [1.0, -1.0].map(|sign| {
+        let ray = Array1::from_shape_fn(n, |i| {
+            let step = sign * direction[i];
+            if blocked(i, step) { 0.0 } else { step }
+        });
+        let fall = -query.gradient.dot(&ray);
+        (ray, fall)
+    });
+    if sides[1].1 > sides[0].1 {
+        sides.swap(0, 1);
+    }
 
     let roundoff_floor = 16.0 * f64::EPSILON * query.baseline_cost.abs().max(1.0);
     let floor = if query.objective_resolution.is_finite() && query.objective_resolution > 0.0 {
@@ -462,27 +488,33 @@ pub fn adjudicate_negative_curvature<E>(
         roundoff_floor
     };
     let largest = query.largest_step;
-    let alpha_min = match negative_curvature_claim(lambda_min, largest, floor) {
-        Some(NegativeCurvatureClaim::Resolvable { alpha_min }) => alpha_min,
-        Some(NegativeCurvatureClaim::Unresolvable {
-            predicted_at_largest,
-        }) => {
-            return Verdict::Unresolvable {
+    // The steps of a side: none where the claim predicts nothing the objective resolves.
+    let ladder = |fall: f64| -> Result<Vec<f64>, Verdict> {
+        match negative_curvature_claim(lambda_min, fall, largest, floor) {
+            Some(NegativeCurvatureClaim::Resolvable { alpha_min }) => {
+                let mut steps = vec![largest];
+                let mut alpha = largest;
+                while alpha > alpha_min && alpha > f64::EPSILON {
+                    alpha *= 0.5;
+                    steps.push(alpha);
+                }
+                Ok(steps)
+            }
+            Some(NegativeCurvatureClaim::Unresolvable {
+                predicted_at_largest,
+            }) => Err(Verdict::Unresolvable {
                 lambda_min,
                 predicted_at_largest,
-            };
+            }),
+            None => Err(Verdict::Declined(NegativeCurvatureDecline::Malformed)),
         }
-        None => return Verdict::Declined(NegativeCurvatureDecline::Malformed),
     };
-    let mut steps = Vec::new();
-    let mut alpha = largest;
-    loop {
-        steps.push(alpha);
-        if alpha <= alpha_min || alpha <= f64::EPSILON {
-            break;
-        }
-        alpha *= 0.5;
-    }
+    // The first side falls at least as fast, so its range holds the other's.
+    let steps = match ladder(sides[0].1) {
+        Ok(steps) => steps,
+        Err(verdict) => return verdict,
+    };
+    let other_steps = ladder(sides[1].1).unwrap_or_default();
     let point_at = |ray: &Array1<f64>, alpha: f64| {
         project_to_box(
             &(point + &ray.mapv(|value| alpha * value)),
@@ -499,10 +531,9 @@ pub fn adjudicate_negative_curvature<E>(
     let (mut probed, mut clamped, mut failed, mut non_finite) = (0usize, 0usize, 0usize, 0usize);
     let mut best_seen = f64::INFINITY;
     let mut confirmed: Option<(Array1<f64>, f64, f64)> = None;
-    'signs: for sign in [primary_sign, -primary_sign] {
-        let ray = direction.mapv(|value| sign * value);
-        for &alpha in &steps {
-            let trial = point_at(&ray, alpha);
+    'sides: for ((ray, _), steps) in sides.iter().zip([&steps, &other_steps]) {
+        for &alpha in steps {
+            let trial = point_at(ray, alpha);
             if same_point(&trial) {
                 clamped += 1;
                 continue;
@@ -512,8 +543,8 @@ pub fn adjudicate_negative_curvature<E>(
                     probed += 1;
                     best_seen = best_seen.min(value);
                     if value < query.baseline_cost - floor {
-                        confirmed = Some((ray, alpha, value));
-                        break 'signs;
+                        confirmed = Some((ray.clone(), alpha, value));
+                        break 'sides;
                     }
                 }
                 Ok(_) => non_finite += 1,
@@ -530,14 +561,15 @@ pub fn adjudicate_negative_curvature<E>(
                 clamped_onto_point: clamped,
                 failed,
                 non_finite,
-                steps: steps.len(),
+                steps: steps.len() + other_steps.len(),
             });
         }
         return Verdict::Contradicted {
             lambda_min,
             probed,
             smallest_step,
-            predicted_at_smallest: 0.5 * lambda_min.abs() * smallest_step * smallest_step,
+            predicted_at_smallest: (sides[0].1 + 0.5 * lambda_min.abs() * smallest_step)
+                * smallest_step,
             best_seen_cost: best_seen,
             decrease_floor: floor,
         };
@@ -785,7 +817,7 @@ mod tests {
         // resolution of 1.23e-5. No step up to one e-fold can resolve it.
         let lambda = -1.294787e-6;
         assert_eq!(
-            negative_curvature_claim(lambda, 1.0, 1.228631e-5),
+            negative_curvature_claim(lambda, 0.0, 1.0, 1.228631e-5),
             Some(NegativeCurvatureClaim::Unresolvable {
                 predicted_at_largest: 0.5 * lambda.abs()
             })
@@ -794,11 +826,11 @@ mod tests {
         // ½|λ|·16 = 1.04e-5 at α = 4, still under the resolution, and at α = 5 it
         // predicts 1.62e-5, which the criterion resolves down to α_min = 4.36.
         assert!(matches!(
-            negative_curvature_claim(lambda, 4.0, 1.228631e-5),
+            negative_curvature_claim(lambda, 0.0, 4.0, 1.228631e-5),
             Some(NegativeCurvatureClaim::Unresolvable { .. })
         ));
         let Some(NegativeCurvatureClaim::Resolvable { alpha_min }) =
-            negative_curvature_claim(lambda, 5.0, 1.228631e-5)
+            negative_curvature_claim(lambda, 0.0, 5.0, 1.228631e-5)
         else {
             panic!("½|λ|·25 exceeds the resolution");
         };
@@ -806,18 +838,18 @@ mod tests {
         assert!(alpha_min < 5.0);
         // A prediction exactly at the resolution is not resolvable.
         assert_eq!(
-            negative_curvature_claim(-2.0, 1.0, 1.0),
+            negative_curvature_claim(-2.0, 0.0, 1.0, 1.0),
             Some(NegativeCurvatureClaim::Unresolvable {
                 predicted_at_largest: 1.0
             })
         );
-        assert_eq!(negative_curvature_claim(1e-3, 1.0, 1e-5), None);
-        assert_eq!(negative_curvature_claim(-1e-3, 0.0, 1e-5), None);
-        assert_eq!(negative_curvature_claim(-1e-3, 1.0, 0.0), None);
-        assert_eq!(negative_curvature_claim(f64::NAN, 1.0, 1e-5), None);
-        // The magnitude both a single claim and a definiteness test shifted to the
-        // criterion's resolution read: 2·res/α², and the claim is unresolvable exactly
-        // at or under it.
+        assert_eq!(negative_curvature_claim(1e-3, 0.0, 1.0, 1e-5), None);
+        assert_eq!(negative_curvature_claim(-1e-3, 0.0, 0.0, 1e-5), None);
+        assert_eq!(negative_curvature_claim(-1e-3, 0.0, 1.0, 0.0), None);
+        assert_eq!(negative_curvature_claim(f64::NAN, 0.0, 1.0, 1e-5), None);
+        assert_eq!(negative_curvature_claim(-1e-3, f64::NAN, 1.0, 1e-5), None);
+        // The magnitude a definiteness test shifted to the criterion's resolution reads:
+        // 2·res/α². Without a slope the claim is unresolvable exactly at or under it.
         assert_eq!(
             unresolvable_curvature_magnitude(1.0, 1.228631e-5),
             Some(2.0 * 1.228631e-5)
@@ -826,13 +858,96 @@ mod tests {
         assert_eq!(unresolvable_curvature_magnitude(0.0, 1.0), None);
         assert_eq!(unresolvable_curvature_magnitude(1.0, f64::NAN), None);
         assert!(matches!(
-            negative_curvature_claim(-0.5, 2.0, 1.0),
+            negative_curvature_claim(-0.5, 0.0, 2.0, 1.0),
             Some(NegativeCurvatureClaim::Unresolvable { .. })
         ));
         assert!(matches!(
-            negative_curvature_claim(-0.5 - 1e-12, 2.0, 1.0),
+            negative_curvature_claim(-0.5 - 1e-12, 0.0, 2.0, 1.0),
             Some(NegativeCurvatureClaim::Resolvable { .. })
         ));
+    }
+
+    /// `α_min` is the step at which the model predicts the resolution, on the falling side
+    /// and on the other, also where one of the two terms outweighs the other by far.
+    #[test]
+    fn the_smallest_step_of_a_claim_predicts_the_resolution() {
+        let resolution = 1e-5;
+        for lambda in [-1e-14, -1e-3, -2.0, -1e6] {
+            for fall in [1e3, 1e-2, 1e-9, 0.0, -1e-9, -1e-2, -1e3] {
+                let Some(NegativeCurvatureClaim::Resolvable { alpha_min }) =
+                    negative_curvature_claim(lambda, fall, 1e300_f64.sqrt(), resolution)
+                else {
+                    panic!("λ={lambda:e}, fall={fall:e} is resolvable far enough out");
+                };
+                let bend = 0.5 * f64::abs(lambda) * alpha_min * alpha_min;
+                let terms = f64::abs(fall) * alpha_min + bend + resolution;
+                let gap = fall * alpha_min + bend - resolution;
+                assert!(
+                    alpha_min > 0.0 && gap.abs() <= 16.0 * f64::EPSILON * terms,
+                    "λ={lambda:e}, fall={fall:e}: α_min={alpha_min:e} misses by {gap:e}"
+                );
+            }
+        }
+    }
+
+    /// `f = -x/100 - x²/2000`: the curvature alone predicts 5e-4 at the largest step, under
+    /// the resolution 1e-3, and with the slope it is 1.05e-2. The criterion falls, and only
+    /// that side is tried.
+    #[test]
+    fn a_slope_along_the_negative_curvature_counts_towards_the_claim() {
+        let point = array![0.0];
+        let gradient = array![-1e-2];
+        let basis = ndarray::Array2::<f64>::eye(1);
+        let reduced = array![[-1e-3]];
+        let (lower, upper) = (array![-1.0], array![1.0]);
+        let mut q = query(&point, &gradient, &basis, &reduced, &lower, &upper, 0.0);
+        q.objective_resolution = 1e-3;
+        q.diagonal_scale = 0.0;
+        let verdict = adjudicate_negative_curvature(&q, |x: &Array1<f64>| -> Result<f64, ()> {
+            Ok(-1e-2 * x[0] - 5e-4 * x[0] * x[0])
+        });
+        let NegativeCurvatureVerdict::Descended { point: end, .. } = verdict else {
+            panic!("the criterion falls by ten resolutions, got {verdict:?}");
+        };
+        assert_eq!(end[0], 1.0);
+        // An objective that does not fall contradicts the claim on that side alone.
+        let mut tried = Vec::new();
+        let verdict = adjudicate_negative_curvature(&q, |x: &Array1<f64>| -> Result<f64, ()> {
+            tried.push(x[0]);
+            Ok(0.0)
+        });
+        assert!(
+            matches!(verdict, NegativeCurvatureVerdict::Contradicted { .. }),
+            "{verdict:?}"
+        );
+        assert!(
+            tried.len() > 1 && tried.iter().all(|&x| x > 0.0),
+            "{tried:?}"
+        );
+    }
+
+    /// The gradient's large component pushes against an active bound. No trial can move that
+    /// way, so it adds nothing to the claim, and what is left is under the resolution.
+    #[test]
+    fn a_slope_against_an_active_bound_does_not_count() {
+        let point = array![1.0, 0.0];
+        let gradient = array![-1.0, 0.0];
+        let basis = ndarray::Array2::<f64>::eye(2);
+        let reduced = array![[0.0, -1e-3], [-1e-3, 0.0]];
+        let (lower, upper) = (array![-1.0, -1.0], array![1.0, 1.0]);
+        let mut q = query(&point, &gradient, &basis, &reduced, &lower, &upper, 0.0);
+        q.objective_resolution = 1e-3;
+        q.diagonal_scale = 0.0;
+        let mut calls = 0;
+        let verdict = adjudicate_negative_curvature(&q, |_: &Array1<f64>| -> Result<f64, ()> {
+            calls += 1;
+            Ok(0.0)
+        });
+        assert!(
+            matches!(verdict, NegativeCurvatureVerdict::Unresolvable { .. }),
+            "{verdict:?}"
+        );
+        assert_eq!(calls, 0);
     }
 
     #[test]
