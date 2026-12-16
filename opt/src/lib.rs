@@ -1081,15 +1081,31 @@ fn noise_tolerant_ratio(
     (actual_reduction + slack) / (predicted_reduction + slack)
 }
 
-/// The `r·ε_f` both sides of [`noise_tolerant_ratio`] carry. A band that is
-/// not a finite non-negative number is no band: `0`, the classical ratio.
+/// The `r·ε_f` both sides of [`noise_tolerant_ratio`] carry.
 fn noise_tolerant_slack(objective_band: f64, very_successful: f64) -> f64 {
-    let band = if objective_band.is_finite() && objective_band > 0.0 {
+    2.0 / (1.0 - very_successful) * usable_band(objective_band)
+}
+
+/// A band that is not a finite non-negative number is no band: `0`.
+fn usable_band(objective_band: f64) -> f64 {
+    if objective_band.is_finite() && objective_band > 0.0 {
         objective_band
     } else {
         0.0
-    };
-    2.0 / (1.0 - very_successful) * band
+    }
+}
+
+/// Whether the trial's value lies above the incumbent's by more than `2ε_f`,
+/// the most that two evaluations with errors up to `ε_f = objective_band` can
+/// differ by at equal true values. A value that is not a number is worse.
+///
+/// A stationary trial that is resolvably worse is another critical point, such
+/// as a plateau the step overshot onto. A trial-point stationarity exit leaves
+/// it to the ratio test, which rejects it, and the search goes on from the
+/// incumbent.
+fn resolvably_worse(f_incumbent: f64, f_trial: f64, objective_band: f64) -> bool {
+    let rise = f_trial - f_incumbent;
+    rise.is_nan() || rise > 2.0 * usable_band(objective_band)
 }
 
 // =====================================================================
@@ -8151,24 +8167,32 @@ impl ArcCore {
             let s_trial = candidate.step;
             let s_norm = candidate.step_norm;
             let denom = candidate.predicted_decrease;
-            // Trial-point gradient short-circuit. If the projected
-            // gradient at the trial is already within tolerance, we are
-            // at a stationary point — accept regardless of the noisy
-            // rho ratio. Without this check, a good step at a flat
-            // minimum can be repeatedly rejected by an undefined rho
-            // and the run never registers the convergence it already
-            // produced.
+            // The larger of the incumbent's and the trial's stated objective
+            // bands; samples without bands state an exact objective.
+            let objective_band = b_k
+                .as_ref()
+                .map(|bands| bands.objective)
+                .into_iter()
+                .chain(b_trial.as_ref().map(|bands| bands.objective))
+                .fold(0.0_f64, f64::max);
+            // Trial-point stationarity exit. A trial that certifies and is not
+            // resolvably worse than the incumbent ends the run whatever the
+            // ratio says: at a flat minimum the ratio is noise, and a good
+            // step could be rejected again and again. Where no sample states a
+            // band, the values are resolved to `noise_floor`.
             let g_proj_trial = self.projected_gradient(&x_trial, &g_trial);
             let g_trial_norm = g_proj_trial.dot(&g_proj_trial).sqrt();
             let trial_active = self.second_order_active_mask(&x_trial, &g_trial);
-            if let Some(termination) = second_order_stationarity_exit(
-                b_trial.as_ref(),
-                &g_proj_trial,
-                g_trial_norm,
-                &h_trial,
-                &trial_active,
-                effective_tol,
-            ) {
+            if !resolvably_worse(f_k, f_trial, noise_floor.max(objective_band))
+                && let Some(termination) = second_order_stationarity_exit(
+                    b_trial.as_ref(),
+                    &g_proj_trial,
+                    g_trial_norm,
+                    &h_trial,
+                    &trial_active,
+                    effective_tol,
+                )
+            {
                 if h_trial.nrows() != n || h_trial.ncols() != n {
                     return Err(ArcError::HessianShapeMismatch {
                         expected: n,
@@ -8189,22 +8213,14 @@ impl ArcCore {
                     termination,
                 ));
             }
-            // The trial did not certify and the model promised no more than
+            // The trial is not the answer and the model promised no more than
             // the objective resolves: the incumbent is the floor verdict.
             if below_noise_floor {
                 model_noise_floor!(denom);
             }
             // Sun–Nocedal noise-tolerant ratio, with the very-successful
             // threshold `eta2` as the `c₂` that sets its band weight (see
-            // `noise_tolerant_ratio`). The band is the larger of the
-            // incumbent's and the trial's stated objective bands; samples
-            // without bands state an exact objective.
-            let objective_band = b_k
-                .as_ref()
-                .map(|bands| bands.objective)
-                .into_iter()
-                .chain(b_trial.as_ref().map(|bands| bands.objective))
-                .fold(0.0_f64, f64::max);
+            // `noise_tolerant_ratio`).
             let rho = noise_tolerant_ratio(f_k - f_trial, denom, objective_band, self.eta2);
             model_failure_streak = 0;
             // ARC accept/reject decision:
@@ -11610,8 +11626,8 @@ impl MatrixFreeTrustRegionCore {
             // than burning the iteration budget. Same pathology as ARC;
             // see `ARC_NUMERICAL_CONV_FACTOR` for the constant's
             // justification.
-            let f_scale = (1.0 + sample.value.abs()) * f64::EPSILON;
-            if predicted <= ARC_NUMERICAL_CONV_FACTOR * f_scale {
+            let noise_floor = ARC_NUMERICAL_CONV_FACTOR * (1.0 + sample.value.abs()) * f64::EPSILON;
+            if predicted <= noise_floor {
                 let curvature_active = self.second_order_active_mask_vec(&x_k, &sample.gradient);
                 match reduced_negative_curvature_step(
                     &sample.hessian,
@@ -11634,7 +11650,7 @@ impl MatrixFreeTrustRegionCore {
                             hvp_evals,
                             TerminationReason::ModelNoiseFloor {
                                 predicted_decrease: predicted,
-                                noise_floor: (1.0 + sample.value.abs()) * f64::EPSILON,
+                                noise_floor,
                                 grad_norm: g_proj_norm,
                             },
                         );
@@ -11866,14 +11882,16 @@ impl MatrixFreeTrustRegionCore {
                 continue;
             }
 
-            // Trial-point gradient short-circuit. If the projected
-            // gradient at the trial is already within tolerance, we
-            // are at a stationary point — accept regardless of the
-            // (potentially noisy) rho ratio. Mirrors the ARC fix; same
-            // pathology applies to the matrix-free trust-region path.
+            // Trial-point stationarity exit, as in ARC: a stationary trial that
+            // is not resolvably worse than the incumbent ends the run whatever
+            // the (potentially noisy) ratio says. Operator samples state no
+            // band, so the values are resolved to `noise_floor`.
             let g_proj_trial = self.projected_gradient(&x_trial, &trial.gradient);
             let g_trial_norm = g_proj_trial.dot(&g_proj_trial).sqrt();
-            if g_trial_norm.is_finite() && g_trial_norm <= effective_tol {
+            if g_trial_norm.is_finite()
+                && g_trial_norm <= effective_tol
+                && !resolvably_worse(sample.value, trial.value, noise_floor)
+            {
                 let trial_active = self.second_order_active_mask_vec(&x_trial, &trial.gradient);
                 match reduced_negative_curvature_step(
                     &trial.hessian,
