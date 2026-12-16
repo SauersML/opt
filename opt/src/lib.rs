@@ -22042,6 +22042,49 @@ mod riemannian {
             );
         }
 
+        /// A curved valley, `½k(y − x²)² + ½(x − 1)²` with `k = 1e4`: steps held to the
+        /// steepest direction's length would need on the order of `k` iterations. The
+        /// values are rounded to `1e-9`, so the last digits have to come from the
+        /// gradient.
+        #[test]
+        fn a_flat_valley_is_followed_past_the_resolution_of_its_values() {
+            struct Valley;
+            const K: f64 = 1.0e4;
+            impl RiemannianObjective<String> for Valley {
+                fn value_gradient(
+                    &mut self,
+                    point: ArrayView1<'_, f64>,
+                ) -> Result<(f64, Array1<f64>), String> {
+                    let (x, gap) = (point[0], point[1] - point[0] * point[0]);
+                    let value = 1.0 + 0.5 * K * gap * gap + 0.5 * (x - 1.0) * (x - 1.0);
+                    let slope = array![-2.0 * K * gap * x + x - 1.0, K * gap];
+                    Ok(((value * 1.0e9).round() / 1.0e9, slope))
+                }
+                fn hessian_vector_product(
+                    &mut self,
+                    point: ArrayView1<'_, f64>,
+                    tangent: ArrayView1<'_, f64>,
+                ) -> Result<Option<Array1<f64>>, String> {
+                    let (x, y) = (point[0], point[1]);
+                    let h = array![
+                        [K * (6.0 * x * x - 2.0 * y) + 1.0, -2.0 * K * x],
+                        [-2.0 * K * x, K]
+                    ];
+                    Ok(Some(h.dot(&tangent)))
+                }
+            }
+            let termination = RiemannianTrustRegion {
+                value_band: 1.0e-9,
+                grad_tol: 1.0e-8,
+                stationarity_reference: Some(1.0),
+                ..solver(500)
+            }
+            .minimize(&euclidean(2), &mut Valley, array![0.0, 0.0].view())
+            .expect("the trust region runs");
+            assert!(termination.certifies(), "{termination:?}");
+            assert!((termination.point[0] - 1.0).abs() < 1.0e-6, "{termination:?}");
+        }
+
         #[test]
         fn cauchy_points_converge_without_curvature() {
             let mut objective = square(false);
