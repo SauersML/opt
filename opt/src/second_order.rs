@@ -202,10 +202,11 @@ pub enum NegativeCurvatureClaim {
     /// `alpha_max` down to `alpha_min`, where the prediction reaches the resolution,
     /// are its whole falsifiable range.
     Resolvable { alpha_min: f64 },
-    /// The decrease the claim predicts at `alpha_max` is at or below the criterion's
-    /// resolution. No allowed step can produce a decrease the criterion represents, so
-    /// the criterion can neither confirm nor falsify the claim, and a curvature it
-    /// cannot resolve cannot refuse the point.
+    /// The largest decrease the claim predicts over the steps up to `alpha_max` is at or
+    /// below the criterion's resolution, and zero where the claim predicts a rise. No
+    /// allowed step can produce a decrease the criterion represents, so the criterion
+    /// can neither confirm nor falsify the claim, and a curvature it cannot resolve
+    /// cannot refuse the point.
     Unresolvable { predicted_at_largest: f64 },
 }
 
@@ -245,7 +246,8 @@ pub fn negative_curvature_claim(
         return None;
     }
     let curvature = lambda_min.abs();
-    let predicted_at_largest = (fall + 0.5 * curvature * alpha_max) * alpha_max;
+    // `d` is convex, so over the steps it is largest at `α_max` or at zero.
+    let predicted_at_largest = ((fall + 0.5 * curvature * alpha_max) * alpha_max).max(0.0);
     if predicted_at_largest <= objective_resolution {
         return Some(NegativeCurvatureClaim::Unresolvable {
             predicted_at_largest,
@@ -841,6 +843,13 @@ mod tests {
             negative_curvature_claim(-2.0, 0.0, 1.0, 1.0),
             Some(NegativeCurvatureClaim::Unresolvable {
                 predicted_at_largest: 1.0
+            })
+        );
+        // A side the model rises on offers no decrease, not a negative one.
+        assert_eq!(
+            negative_curvature_claim(-1e-7, -1e-6, 1.0, 1e-5),
+            Some(NegativeCurvatureClaim::Unresolvable {
+                predicted_at_largest: 0.0
             })
         );
         assert_eq!(negative_curvature_claim(1e-3, 0.0, 1.0, 1e-5), None);
