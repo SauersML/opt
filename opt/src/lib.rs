@@ -21252,22 +21252,22 @@ mod trust_region_policy_noise_band_tests {
 }
 
 pub use riemannian::{
-    ModelError, RiemannianGeometry, RiemannianObjective, RiemannianTrustRegion,
-    RiemannianTrustRegionError, RiemannianTrustRegionTermination, relative_stationarity,
+    RiemannianGeometry, RiemannianObjective, RiemannianTrustRegion, RiemannianTrustRegionError,
+    RiemannianTrustRegionTermination, StepState, relative_stationarity,
 };
 
 /// A trust-region method on an embedded Riemannian manifold, solved in the
 /// tangent spaces under the manifold metric.
 mod riemannian {
-    use super::accumulation_growth;
+    use super::{ValueBand, accumulation_growth};
     use ndarray::{Array1, ArrayView1};
 
-    /// Linear factor of the Steihaug truncated-CG forcing sequence: the inner CG
-    /// solve stops once the residual reaches `min(η·‖r₀‖, ‖r₀‖²)`. The quadratic
-    /// term gives an inexact Newton step super-linear convergence near the
-    /// optimum, while `η·‖r₀‖` caps wasted inner work far from it (Nocedal &
-    /// Wright, *Numerical Optimization*, §7.1, eq. 7.3).
-    const STEIHAUG_CG_FORCING_FACTOR: f64 = 1.0e-2;
+    /// Linear factor of the Krylov forcing sequence: the inner solve stops once the
+    /// model's residual reaches `min(η·‖g‖, ‖g‖²)`. The quadratic term gives an
+    /// inexact Newton step super-linear convergence near the optimum, while `η·‖g‖`
+    /// caps wasted inner work far from it (Nocedal & Wright, *Numerical
+    /// Optimization*, §7.1, eq. 7.3).
+    const KRYLOV_FORCING_FACTOR: f64 = 1.0e-2;
 
     /// The geometry a [`RiemannianTrustRegion`] runs on: an embedded manifold in
     /// its ambient coordinates.
@@ -21318,6 +21318,11 @@ mod riemannian {
         /// Value and ambient differential at `point`.
         fn value_gradient(&mut self, point: ArrayView1<'_, f64>) -> Result<(f64, Array1<f64>), E>;
 
+        /// The error the last evaluated value carries, asked for after every evaluation.
+        /// [`ValueBand::representation`] is only right where nothing is summed: with an
+        /// error declared too small, a solve takes noise for a rise and stops early.
+        fn value_band(&self) -> ValueBand;
+
         /// Riemannian Hessian–vector product at `point` along a tangent, or `None`
         /// when the objective exposes no curvature. The solver never fabricates a
         /// Hessian: without one it takes the Cauchy point.
@@ -21338,18 +21343,16 @@ mod riemannian {
         InitialPointLength { expected: usize, got: usize },
         #[error("trust-region radius must be finite and positive")]
         InvalidRadius,
-        #[error("trust-region value band must be finite and non-negative")]
+        #[error(
+            "trust-region objective declared a value error that is not finite and non-negative"
+        )]
         InvalidValueBand,
-        #[error("trust-region model error rate must be finite and positive")]
-        InvalidModelErrorRate,
         #[error("trust-region gradient tolerance must be finite and non-negative")]
         InvalidGradientTolerance,
         #[error("trust-region stationarity reference must be finite and non-negative")]
         InvalidStationarityReference,
         #[error("trust-region objective returned a non-finite value")]
         NonFiniteValue,
-        #[error("trust-region objective returned a non-finite terminal value")]
-        NonFiniteTerminalValue,
         /// The absolute sum behind a metric norm's backward-error band overflowed,
         /// so no finite band can separate roundoff from an indefinite metric.
         #[error("Riemannian metric norm error bound overflowed")]
@@ -21360,14 +21363,16 @@ mod riemannian {
         IndefiniteMetric,
         #[error("metric product expected length {expected}, got {got}")]
         MetricProductLength { expected: usize, got: usize },
+        #[error("Hessian–vector product returned a non-finite curvature")]
+        NonFiniteCurvature,
         #[error("Hessian–vector product became unavailable mid-subproblem")]
         CurvatureWithdrawnMidSubproblem,
-        #[error("Hessian–vector product unavailable while scoring the model")]
-        CurvatureWithdrawnWhileScoring,
     }
 
     /// Terminal state of a [`RiemannianTrustRegion`] run: the iterate reached and
-    /// the numbers its first-order certificate was decided against.
+    /// the numbers its first-order certificate was decided against. `point`,
+    /// `stationarity_reference` and `steps` are all a resumed solve needs to take the
+    /// steps this run would have taken next.
     #[derive(Clone, Debug)]
     pub struct RiemannianTrustRegionTermination {
         /// The last iterate, whether or not the certificate holds: the work a
@@ -21379,51 +21384,53 @@ mod riemannian {
         pub residual: f64,
         /// The bound `residual` was compared against.
         pub tolerance: f64,
-        /// The trust radius the next iteration would use. With `point` and
-        /// `stationarity_reference` it is the whole state a resumed solve needs:
-        /// restarting at the configured `Δ₀` instead would relearn the step scale.
-        pub radius: f64,
         /// The gradient norm the certificate was scaled by (the first run's, carried
         /// by a resume), so a resumed solve decides its certificate on the same scale.
         pub stationarity_reference: f64,
-        /// The model's measured error rate at the last trial (see
-        /// [`RiemannianTrustRegion`]), carried by a resume so the next radius comes from
-        /// what the run already measured. `None` before any trial.
-        pub model_error: Option<ModelError>,
-        /// Whether the run ended because no step the measured bound allows can
-        /// promise a decrease above the objective's value band: no resolvable
-        /// progress is left at this point.
+        /// What the run has learned about its next step.
+        pub steps: StepState,
+        /// Whether the run ended because neither the objective's values nor its gradient
+        /// resolve any further progress from this point.
         pub resolution_limited: bool,
     }
 
-    /// How fast the trust region's model was measured to go wrong along a step.
-    ///
-    /// With the Riemannian Hessian and a second-order retraction the model is
-    /// quadratic and its error along a step `s` is at most `(L/6)‖s‖³` for `L` a
-    /// Lipschitz constant of the Hessian; with the first-order model it is at most
-    /// `(L/2)‖s‖²` for `L` one of the gradient. A trial measures the error as the gap
-    /// between the predicted and the actual decrease, and `rate` is the `L` that
-    /// gap implies: `6·|gap| / ‖s‖³` or `2·|gap| / ‖s‖²`, with the gap floored at the
-    /// objective's value band (a smaller gap cannot be told from rounding).
+    /// How far the next step of a [`RiemannianTrustRegion`] may go, and what the trials
+    /// so far say about it.
     #[derive(Clone, Copy, Debug, PartialEq)]
-    pub struct ModelError {
-        pub rate: f64,
-        /// Whether `rate` bounds the quadratic (Hessian) model's error, else the
-        /// linear one's.
-        pub quadratic_model: bool,
+    pub struct StepState {
+        /// The longest step allowed.
+        longest: f64,
+        /// How fast the model went wrong along the last accepted step: the `L` in
+        /// `(L/6)‖s‖³` for the quadratic model, in `(L/2)‖s‖²` for the linear one. Zero
+        /// where no accepted step has measured it since the last change of length.
+        rate: f64,
+        /// Whether a trial from this point was too long.
+        shrunk: bool,
+        /// How far the gradient norm was from the model's at the last trial from this
+        /// point that only the gradient could judge.
+        gradient_gap: f64,
+        /// How far the current value lies below the lowest upper end, value plus error, of
+        /// those accepted before it. Rises too small to resolve must not add up past it.
+        room: f64,
     }
 
-    impl ModelError {
-        /// The radius maximizing the decrease the model plus its measured error bound
-        /// guarantees along the gradient, at gradient norm `g` and curvature `kappa`
-        /// along the gradient: the positive root of `g − κ r − (L/2) r² = 0` for the
-        /// cubic bound, or `g / L` for the quadratic one.
-        fn radius(&self, g: f64, kappa: f64) -> f64 {
-            if self.quadratic_model {
-                2.0 * g / (kappa + (kappa * kappa + 2.0 * self.rate * g).sqrt())
-            } else {
-                g / self.rate
+    impl StepState {
+        fn first(radius: f64) -> Self {
+            Self {
+                longest: radius,
+                rate: 0.0,
+                shrunk: false,
+                gradient_gap: f64::INFINITY,
+                room: f64::INFINITY,
             }
+        }
+
+        /// A trial of this length failed. Halving is the bisection of what is left: the
+        /// rate measured at the failure says nothing about steps much shorter.
+        fn shrink(&mut self, length: f64) {
+            self.longest = 0.5 * length;
+            self.rate = 0.0;
+            self.shrunk = true;
         }
     }
 
@@ -21445,31 +21452,42 @@ mod riemannian {
     /// ```
     ///
     /// with `g_x` the metric and `H` the Riemannian Hessian (through
-    /// Hessian–vector products only), and approximately solves
-    /// `min_{η ∈ T_xM, ‖η‖_g ≤ Δ} m(η)`. With curvature and a second-order
-    /// retraction the step is Steihaug truncated CG in the metric (stopping at
-    /// negative curvature or the boundary); otherwise it is the Cauchy point, the
-    /// exact minimizer along steepest descent inside the region, whose linear
-    /// model is first-order correct along any retraction.
+    /// Hessian–vector products only).
     ///
-    /// No step-control constant is declared. Each trial measures how fast the model
-    /// goes wrong ([`ModelError`]): the model plus that error bound is an upper model
-    /// of `f`, and the next radius maximizes the decrease it guarantees along the
-    /// gradient ([`ModelError::radius`]), so growth and shrinkage both follow from
-    /// the measurement. A step is accepted when it decreases `f` by more than the
-    /// objective's value band, the smallest decrease its arithmetic can resolve;
-    /// the run ends when even the bounded step cannot promise that much.
+    /// An accepted step measures how fast the model goes wrong, and the model plus that
+    /// error is an upper model of `f`. With curvature and a second-order retraction the
+    /// next step minimizes `m(η) + (L/6)‖η‖³_g` over the Krylov space of `H` and the
+    /// gradient, so a flat direction gets a long step while a steep one is held back; a
+    /// bound on the gradient direction alone would give every direction the steepest
+    /// one's length. Otherwise it is `−grad / L`, the minimizer of the linear model's
+    /// upper bound. The rate comes from the decrease, or, where the promised decrease is
+    /// below what the values resolve, from the gradient norm. It is a fact about steps of
+    /// the length it was measured on, so a step is at most twice as long as any accepted
+    /// before it, and a failed trial is halved.
+    ///
+    /// Any resolved decrease is enough. A step held by the rate that keeps only a share `r`
+    /// of its promise raises the rate at least `2(1 − r)`-fold for the linear model and
+    /// `1.5(1 − r)`-fold for the quadratic one, and the rate cannot pass the function's own,
+    /// so poor steps end by themselves.
+    ///
+    /// A step is accepted when it decreases `f` by more than the two values' error
+    /// ([`RiemannianObjective::value_band`]). Where the model promises no more than that
+    /// error can hide, the gradient decides: the step is also accepted if the gradient
+    /// norm falls and `f` is not resolvably above any value accepted before. A step too short
+    /// for either to tell is lengthened, unless a longer one has failed or the model has
+    /// its minimizer there. The run ends when shortening it no longer brings the gradient
+    /// closer to the model's.
     #[derive(Debug, Clone, PartialEq)]
     pub struct RiemannianTrustRegion {
-        /// The radius of the first trial, used until the model's error has been
-        /// measured (or carried in through `model_error`).
+        /// The longest first step.
         pub radius: f64,
-        /// Relative rounding of the objective's values, declared by the caller from
-        /// its own arithmetic (for `n` accumulated terms at unit roundoff `u`,
-        /// `√n·u`): decreases below `value_band·|f|` are not resolved.
-        pub value_band: f64,
-        /// A measured model error to start from (a resume passes its run's).
-        pub model_error: Option<ModelError>,
+        /// The step state of the run this one continues, which replaces `radius`.
+        pub resume: Option<StepState>,
+        /// The memory the basis of the model step may take, in bytes. It holds a vector as
+        /// long as the point for every direction, and never fewer than one. A model that
+        /// needs more gets the best step in the directions kept.
+        /// Such a run can end a little earlier at the value's resolution (`resolution_limited`).
+        pub basis_bytes: usize,
         /// Iteration budget.
         pub max_iter: usize,
         /// Bound on the relative stationarity certificate.
@@ -21515,15 +21533,6 @@ mod riemannian {
             if !self.radius.is_finite() || self.radius <= 0.0 {
                 return Err(RiemannianTrustRegionError::InvalidRadius);
             }
-            if !self.value_band.is_finite() || self.value_band < 0.0 {
-                return Err(RiemannianTrustRegionError::InvalidValueBand);
-            }
-            if self
-                .model_error
-                .is_some_and(|e| !e.rate.is_finite() || e.rate <= 0.0)
-            {
-                return Err(RiemannianTrustRegionError::InvalidModelErrorRate);
-            }
             if !self.grad_tol.is_finite() || self.grad_tol < 0.0 {
                 return Err(RiemannianTrustRegionError::InvalidGradientTolerance);
             }
@@ -21534,28 +21543,43 @@ mod riemannian {
                 return Err(RiemannianTrustRegionError::InvalidStationarityReference);
             }
 
-            let mut delta = self.radius;
-            let mut model_error = self.model_error;
+            let mut steps = self.resume.unwrap_or(StepState::first(self.radius));
             let mut resolution_limited = false;
-            // The initial gradient norm: the shift-invariant scale of the relative
-            // stationarity test, unless the caller carries one across a resume.
-            let mut grad0_norm: Option<f64> = self.stationarity_reference;
             let mut iterations = 0usize;
-
-            for _ in 0..self.max_iter {
-                let (f_curr, grad_e) = objective
+            let evaluate = |objective: &mut O,
+                            x: &Array1<f64>|
+             -> Result<
+                (f64, f64, Array1<f64>),
+                RiemannianTrustRegionError<G::Error>,
+            > {
+                let (value, differential) = objective
                     .value_gradient(x.view())
                     .map_err(RiemannianTrustRegionError::Callback)?;
-                if !f_curr.is_finite() {
-                    return Err(RiemannianTrustRegionError::NonFiniteValue);
-                }
-                iterations += 1;
                 let grad = geometry
-                    .riemannian_gradient(x.view(), grad_e.view())
+                    .riemannian_gradient(x.view(), differential.view())
                     .map_err(RiemannianTrustRegionError::Callback)?;
-                let grad_norm = metric_norm(geometry, x.view(), grad.view())?;
-                let grad0 = *grad0_norm.get_or_insert(grad_norm);
-                if relative_stationarity(grad_norm, grad0) <= self.grad_tol {
+                let band = objective.value_band().at(value);
+                if value.is_finite() && !(band.is_finite() && band >= 0.0) {
+                    return Err(RiemannianTrustRegionError::InvalidValueBand);
+                }
+                Ok((value, band, grad))
+            };
+            let (mut f_curr, mut band_curr, mut grad) = evaluate(&mut *objective, &x)?;
+            if !f_curr.is_finite() {
+                return Err(RiemannianTrustRegionError::NonFiniteValue);
+            }
+            let mut grad_norm = metric_norm(geometry, x.view(), grad.view())?;
+            // The initial gradient norm: the shift-invariant scale of the relative
+            // stationarity test, unless the caller carries one across a resume.
+            let grad0 = self.stationarity_reference.unwrap_or(grad_norm);
+            let vector_bytes = (x.len() * size_of::<f64>()).max(1);
+            let directions = (self.basis_bytes / vector_bytes).clamp(1, x.len().max(1));
+
+            for _ in 0..self.max_iter {
+                iterations += 1;
+                if !grad_norm.is_finite()
+                    || relative_stationarity(grad_norm, grad0) <= self.grad_tol
+                {
                     break;
                 }
 
@@ -21563,38 +21587,21 @@ mod riemannian {
                 // only for a second-order retraction, so only then is the curvature
                 // probed; the linear term is retraction-independent, so the Cauchy model
                 // stays first-order correct along any retraction.
-                let curvature = if geometry.retraction_is_second_order() {
-                    objective
-                        .hessian_vector_product(x.view(), grad.view())
-                        .map_err(RiemannianTrustRegionError::Callback)?
+                let curved = if geometry.retraction_is_second_order() {
+                    let (x, grad) = (x.view(), grad.view());
+                    krylov_step(geometry, objective, x, grad, grad_norm, directions, steps)?
                 } else {
                     None
                 };
-                let quadratic_model = curvature.is_some();
-                if let Some(error) = model_error.filter(|e| e.quadratic_model == quadratic_model) {
-                    let kappa = match &curvature {
-                        Some(hg) if grad_norm > 0.0 => {
-                            metric_inner(geometry, x.view(), grad.view(), hg.view())?
-                                / (grad_norm * grad_norm)
-                        }
-                        _ => 0.0,
-                    };
-                    delta = error.radius(grad_norm, kappa);
-                }
-
-                let (step, predicted_reduction) = match &curvature {
-                    Some(hg) => {
-                        steihaug(geometry, objective, x.view(), grad.view(), hg.view(), delta)?
-                    }
-                    None => cauchy_point(geometry, x.view(), grad.view(), delta)?,
-                };
-                let resolution = self.value_band * f_curr.abs();
-                // A model offering no descent, or a bounded step promising less than the
-                // value band resolves: no resolvable progress is left here.
-                if predicted_reduction.is_nan()
-                    || predicted_reduction <= 0.0
-                    || (model_error.is_some() && predicted_reduction <= resolution)
-                {
+                let quadratic_model = curved.is_some();
+                let ModelStep {
+                    step,
+                    predicted_reduction,
+                    model_gradient_norm,
+                    is_model_minimizer,
+                } = curved.unwrap_or_else(|| cauchy_step(grad.view(), grad_norm, steps));
+                // A model offering no descent: no progress is left here.
+                if predicted_reduction.is_nan() || predicted_reduction <= 0.0 {
                     resolution_limited = true;
                     break;
                 }
@@ -21602,201 +21609,283 @@ mod riemannian {
                 let trial_x = geometry
                     .retract(x.view(), step.view())
                     .map_err(RiemannianTrustRegionError::Callback)?;
-                let f_trial = objective
-                    .value_gradient(trial_x.view())
-                    .map_err(RiemannianTrustRegionError::Callback)?
-                    .0;
-                let step_norm = metric_inner(geometry, x.view(), step.view(), step.view())?
-                    .max(0.0)
-                    .sqrt();
-                if !f_trial.is_finite() {
-                    // The step left the objective's domain, whose boundary lies within
-                    // it: the next trial bisects that interval, the step that halves the
-                    // worst case when nothing else is known about where the boundary is.
-                    delta = 0.5 * step_norm;
-                    model_error = None;
+                let (f_trial, band_trial, trial_grad) = evaluate(&mut *objective, &trial_x)?;
+                let length = metric_norm(geometry, x.view(), step.view())?;
+                let trial_grad_norm = metric_norm(geometry, trial_x.view(), trial_grad.view())?;
+                if !(f_trial.is_finite() && trial_grad_norm.is_finite()) {
+                    // The step left the objective's domain.
+                    steps.shrink(length);
                     continue;
                 }
                 let actual_reduction = f_curr - f_trial;
-                let band = self.value_band * f_curr.abs().max(f_trial.abs());
-                let gap = (predicted_reduction - actual_reduction).abs().max(band);
-                model_error = (step_norm > 0.0)
-                    .then(|| ModelError {
-                        rate: if quadratic_model {
-                            6.0 * gap / step_norm.powi(3)
-                        } else {
-                            2.0 * gap / (step_norm * step_norm)
-                        },
-                        quadratic_model,
-                    })
-                    .filter(|e| e.rate.is_finite() && e.rate > 0.0);
-                if actual_reduction > band {
-                    x = trial_x;
+                let band = band_curr + band_trial;
+                // Up to twice the band, a true decrease can still be read as none.
+                let resolved = predicted_reduction > 2.0 * band;
+                // Below zero, the trial is resolvably above a value accepted before.
+                let room = steps.room.min(band_curr) + actual_reduction;
+                // A gap of zero is only one below the gradient's own rounding.
+                let gradient_gap = (trial_grad_norm - model_gradient_norm)
+                    .abs()
+                    .max(accumulation_growth(grad.len()) * grad_norm.max(trial_grad_norm));
+                if actual_reduction > band
+                    || (!resolved && trial_grad_norm < grad_norm && room + band_trial >= 0.0)
+                {
+                    let value_gap =
+                        ((predicted_reduction - actual_reduction).abs() - band).max(0.0);
+                    let rate = match (quadratic_model, resolved) {
+                        (true, true) => 6.0 * value_gap / length.powi(3),
+                        (true, false) => 2.0 * gradient_gap / length.powi(2),
+                        (false, true) => 2.0 * value_gap / length.powi(2),
+                        (false, false) => gradient_gap / length,
+                    };
+                    steps = StepState {
+                        longest: steps.longest.max(2.0 * length),
+                        rate: if rate.is_finite() { rate } else { 0.0 },
+                        room,
+                        ..StepState::first(self.radius)
+                    };
+                    (x, f_curr, band_curr) = (trial_x, f_trial, band_trial);
+                    (grad, grad_norm) = (trial_grad, trial_grad_norm);
+                } else if resolved || actual_reduction < -band {
+                    steps.shrink(length);
+                } else if !is_model_minimizer && !steps.shrunk {
+                    // Too short to tell, and nothing says that a longer step fails.
+                    steps.longest = 2.0 * length;
+                    steps.rate = 0.0;
+                } else if gradient_gap >= steps.gradient_gap
+                    || (quadratic_model && model_gradient_norm >= grad_norm)
+                {
+                    // The gradient is as far from the model's as it was on a step twice as
+                    // long, so what is left is its own error; or the model has no smaller
+                    // gradient to offer.
+                    resolution_limited = true;
+                    break;
+                } else {
+                    steps.gradient_gap = gradient_gap;
+                    steps.shrink(length);
                 }
             }
 
             // Budget exhaustion or no resolvable progress is not success merely because
-            // the last iterate is finite: decide the certificate at the terminal point.
-            let (f_final, grad_e_final) = objective
-                .value_gradient(x.view())
-                .map_err(RiemannianTrustRegionError::Callback)?;
-            if !f_final.is_finite() {
-                return Err(RiemannianTrustRegionError::NonFiniteTerminalValue);
-            }
-            let grad_final = geometry
-                .riemannian_gradient(x.view(), grad_e_final.view())
-                .map_err(RiemannianTrustRegionError::Callback)?;
-            let grad_final_norm = metric_norm(geometry, x.view(), grad_final.view())?;
-            let grad0 = grad0_norm.unwrap_or(grad_final_norm);
+            // the last iterate is finite: the certificate is decided at that point.
             Ok(RiemannianTrustRegionTermination {
                 point: x,
                 iterations,
-                residual: relative_stationarity(grad_final_norm, grad0),
+                residual: relative_stationarity(grad_norm, grad0),
                 tolerance: self.grad_tol,
-                radius: delta,
                 stationarity_reference: grad0,
-                model_error,
+                steps,
                 resolution_limited,
             })
         }
     }
 
-    /// Steihaug truncated CG in the metric inner product for
-    /// `min_{‖η‖_g ≤ Δ} m(η) = g_x(grad, η) + ½ g_x(η, Hη)`, returning `(η, m(0) − m(η))`.
-    /// `hg` is the Hessian along the gradient, already probed: the first CG direction is
-    /// `−grad`, so it is that direction's product.
-    fn steihaug<G, O>(
+    /// A step with the decrease its model promises, `m(0) − m(η)`, the norm of the
+    /// model's gradient at its end, `‖grad + Hη‖_g`, and whether it ends at the model's
+    /// own minimizer, which no bound on its length moved.
+    struct ModelStep {
+        step: Array1<f64>,
+        predicted_reduction: f64,
+        model_gradient_norm: f64,
+        is_model_minimizer: bool,
+    }
+
+    /// The bounded minimizer of the linear model along `−grad`.
+    fn cauchy_step(grad: ArrayView1<'_, f64>, grad_norm: f64, steps: StepState) -> ModelStep {
+        let length = if steps.rate > 0.0 {
+            steps.longest.min(grad_norm / steps.rate)
+        } else {
+            steps.longest
+        };
+        ModelStep {
+            step: &grad * -(length / grad_norm),
+            predicted_reduction: length * grad_norm,
+            model_gradient_norm: grad_norm,
+            is_model_minimizer: false,
+        }
+    }
+
+    /// Minimizes the bounded quadratic model over the Krylov space of `H` and the
+    /// gradient, grown by Lanczos in the metric (`H` is self-adjoint there) until the
+    /// model's residual meets the forcing tolerance or `directions` are used up. `None`
+    /// for an objective without curvature.
+    fn krylov_step<G, O>(
         geometry: &G,
         objective: &mut O,
         x: ArrayView1<'_, f64>,
         grad: ArrayView1<'_, f64>,
-        hg: ArrayView1<'_, f64>,
-        delta: f64,
-    ) -> Result<(Array1<f64>, f64), RiemannianTrustRegionError<G::Error>>
+        grad_norm: f64,
+        directions: usize,
+        steps: StepState,
+    ) -> Result<Option<ModelStep>, RiemannianTrustRegionError<G::Error>>
     where
         G: RiemannianGeometry + ?Sized,
         O: RiemannianObjective<G::Error> + ?Sized,
     {
-        let n = grad.len();
-        let mut z = Array1::<f64>::zeros(n);
-        let mut r = grad.to_owned();
-        let mut p = -&r;
-        let r0_norm = metric_norm(geometry, x, r.view())?;
-        let tol = (STEIHAUG_CG_FORCING_FACTOR * r0_norm).min(r0_norm * r0_norm);
-        let max_cg = 2 * n + 1;
-        let mut first = Some(-&hg.to_owned());
-        for _ in 0..max_cg {
-            let hp = match first.take() {
-                Some(hp) => hp,
-                None => objective
-                    .hessian_vector_product(x, p.view())
-                    .map_err(RiemannianTrustRegionError::Callback)?
-                    .ok_or(RiemannianTrustRegionError::CurvatureWithdrawnMidSubproblem)?,
-            };
-            let php = metric_inner(geometry, x, p.view(), hp.view())?;
-            if php <= 0.0 {
-                // Negative curvature: go to the boundary along p.
-                let tau = boundary_tau(geometry, x, z.view(), p.view(), delta)?;
-                let eta = &z + &(&p * tau);
-                let reduction = model_reduction(geometry, objective, x, grad, eta.view())?;
-                return Ok((eta, reduction));
-            }
-            let rr = metric_inner(geometry, x, r.view(), r.view())?;
-            let alpha = rr / php;
-            let z_next = &z + &(&p * alpha);
-            if metric_norm(geometry, x, z_next.view())? >= delta {
-                // The step crossed the boundary: stop on it.
-                let tau = boundary_tau(geometry, x, z.view(), p.view(), delta)?;
-                let eta = &z + &(&p * tau);
-                let reduction = model_reduction(geometry, objective, x, grad, eta.view())?;
-                return Ok((eta, reduction));
-            }
-            z = z_next;
-            let r_next = &r + &(&hp * alpha);
-            let r_next_norm = metric_norm(geometry, x, r_next.view())?;
-            if r_next_norm <= tol {
-                let reduction = model_reduction(geometry, objective, x, grad, z.view())?;
-                return Ok((z, reduction));
-            }
-            let rr_next = metric_inner(geometry, x, r_next.view(), r_next.view())?;
-            let beta = rr_next / rr;
-            p = &(-&r_next) + &(&p * beta);
-            r = r_next;
-        }
-        let reduction = model_reduction(geometry, objective, x, grad, z.view())?;
-        Ok((z, reduction))
-    }
-
-    /// Cauchy point: the exact minimizer of the model along `−grad` inside the
-    /// region. Without curvature the model is the decreasing linear
-    /// `m(τ·(−grad)) = −τ‖grad‖²_g`, minimized on the boundary `τ = Δ / ‖grad‖_g`
-    /// with predicted reduction `Δ·‖grad‖_g`.
-    fn cauchy_point<G: RiemannianGeometry + ?Sized>(
-        geometry: &G,
-        x: ArrayView1<'_, f64>,
-        grad: ArrayView1<'_, f64>,
-        delta: f64,
-    ) -> Result<(Array1<f64>, f64), RiemannianTrustRegionError<G::Error>> {
-        let grad_norm = metric_norm(geometry, x, grad)?;
-        if grad_norm <= 0.0 {
-            return Ok((Array1::<f64>::zeros(grad.len()), 0.0));
-        }
-        let tau = delta / grad_norm;
-        let step = &grad.to_owned() * (-tau);
-        let predicted = tau * grad_norm * grad_norm;
-        Ok((step, predicted))
-    }
-
-    /// Largest `τ ≥ 0` with `‖z + τ p‖_g = Δ`, from
-    /// `‖p‖²_g τ² + 2 g(z,p) τ + (‖z‖²_g − Δ²) = 0`.
-    fn boundary_tau<G: RiemannianGeometry + ?Sized>(
-        geometry: &G,
-        x: ArrayView1<'_, f64>,
-        z: ArrayView1<'_, f64>,
-        p: ArrayView1<'_, f64>,
-        delta: f64,
-    ) -> Result<f64, RiemannianTrustRegionError<G::Error>> {
-        let pp = metric_inner(geometry, x, p, p)?;
-        let zp = metric_inner(geometry, x, z, p)?;
-        let zz = metric_inner(geometry, x, z, z)?;
-        if pp <= 0.0 {
-            return Ok(0.0);
-        }
-        let c = zz - delta * delta;
-        let disc = (zp * zp - pp * c).max(0.0);
-        Ok(((-zp + disc.sqrt()) / pp).max(0.0))
-    }
-
-    /// Model reduction `m(0) − m(η) = −g(grad, η) − ½ g(η, Hη)`.
-    fn model_reduction<G, O>(
-        geometry: &G,
-        objective: &mut O,
-        x: ArrayView1<'_, f64>,
-        grad: ArrayView1<'_, f64>,
-        eta: ArrayView1<'_, f64>,
-    ) -> Result<f64, RiemannianTrustRegionError<G::Error>>
-    where
-        G: RiemannianGeometry + ?Sized,
-        O: RiemannianObjective<G::Error> + ?Sized,
-    {
-        let lin = metric_inner(geometry, x, grad, eta)?;
-        let heta = objective
-            .hessian_vector_product(x, eta)
+        let Some(hg) = objective
+            .hessian_vector_product(x, grad)
             .map_err(RiemannianTrustRegionError::Callback)?
-            .ok_or(RiemannianTrustRegionError::CurvatureWithdrawnWhileScoring)?;
-        let quad = metric_inner(geometry, x, eta, heta.view())?;
-        Ok(-lin - 0.5 * quad)
+        else {
+            return Ok(None);
+        };
+        let tolerance = (KRYLOV_FORCING_FACTOR * grad_norm).min(grad_norm * grad_norm);
+        // Takes every direction of the basis out of `image` with one metric product and
+        // returns the overlap with the last one.
+        let project = |basis: &[Array1<f64>], image: &mut Array1<f64>| {
+            let product = metric_product(geometry, x, image.view())?;
+            let mut overlap = 0.0;
+            let mut removed = Array1::<f64>::zeros(image.len());
+            for q in basis {
+                overlap = q.dot(&product);
+                removed.scaled_add(overlap, q);
+            }
+            *image -= &removed;
+            Ok::<f64, RiemannianTrustRegionError<G::Error>>(overlap)
+        };
+        let mut basis = vec![&grad / grad_norm];
+        let (mut diagonal, mut off_diagonal) = (Vec::<f64>::new(), Vec::<f64>::new());
+        let mut image = hg / grad_norm;
+        loop {
+            let size = basis.len();
+            let image_norm = metric_norm(geometry, x, image.view())?;
+            if !image_norm.is_finite() {
+                return Err(RiemannianTrustRegionError::NonFiniteCurvature);
+            }
+            // Twice: once loses orthogonality as soon as an eigenvalue of `H` has converged.
+            diagonal.push(project(&basis, &mut image)?);
+            project(&basis, &mut image)?;
+            let next = metric_norm(geometry, x, image.view())?;
+            let (coordinates, is_model_minimizer) =
+                tridiagonal_step(&diagonal, &off_diagonal, grad_norm, steps);
+            let residual = next * coordinates[size - 1].abs();
+            let exhausted =
+                size == directions || next <= accumulation_growth(grad.len()) * image_norm;
+            if residual > tolerance && !exhausted {
+                basis.push(&image / next);
+                off_diagonal.push(next);
+                image = objective
+                    .hessian_vector_product(x, basis[size].view())
+                    .map_err(RiemannianTrustRegionError::Callback)?
+                    .ok_or(RiemannianTrustRegionError::CurvatureWithdrawnMidSubproblem)?;
+                continue;
+            }
+            let mut step = Array1::<f64>::zeros(grad.len());
+            for (q, &coordinate) in basis.iter().zip(&coordinates) {
+                step.scaled_add(coordinate, q);
+            }
+            let (mut curvature, mut gradient_squared) = (0.0, residual * residual);
+            for i in 0..size {
+                let mut product = diagonal[i] * coordinates[i];
+                if i > 0 {
+                    product += off_diagonal[i - 1] * coordinates[i - 1];
+                }
+                if i + 1 < size {
+                    product += off_diagonal[i] * coordinates[i + 1];
+                }
+                curvature += coordinates[i] * product;
+                let slope = product + if i == 0 { grad_norm } else { 0.0 };
+                gradient_squared += slope * slope;
+            }
+            return Ok(Some(ModelStep {
+                step,
+                predicted_reduction: -grad_norm * coordinates[0] - 0.5 * curvature,
+                model_gradient_norm: gradient_squared.sqrt(),
+                is_model_minimizer,
+            }));
+        }
     }
 
-    /// Metric inner product `aᵀ G(x) b`.
-    fn metric_inner<G: RiemannianGeometry + ?Sized>(
+    /// The bounded minimizer of `γ·y₀ + ½ yᵀTy` for the symmetric tridiagonal `T`, and
+    /// whether no bound moved it.
+    ///
+    /// It is `y = −(T + μ)⁻¹ γe₀` for the smallest `μ ≥ 0` with `T + μ ≻ 0`,
+    /// `(L/2)‖y‖ ≤ μ` for the error rate `L`, and `‖y‖` within the longest step. `‖y‖`
+    /// falls in `μ`, so bisection finds the shift, with one `O(k)` factorization per trial.
+    fn tridiagonal_step(
+        diagonal: &[f64],
+        off_diagonal: &[f64],
+        gamma: f64,
+        steps: StepState,
+    ) -> (Vec<f64>, bool) {
+        let size = diagonal.len();
+        // `None` unless `T + μ` is positive definite.
+        let solve = |shift: f64| -> Option<Vec<f64>> {
+            let mut pivots = Vec::<f64>::with_capacity(size);
+            let mut y = Vec::<f64>::with_capacity(size);
+            for i in 0..size {
+                let (mut pivot, mut right) =
+                    (diagonal[i] + shift, if i == 0 { -gamma } else { 0.0 });
+                if i > 0 {
+                    let factor = off_diagonal[i - 1] / pivots[i - 1];
+                    pivot -= factor * off_diagonal[i - 1];
+                    right -= factor * y[i - 1];
+                }
+                if pivot.is_nan() || pivot <= 0.0 {
+                    return None;
+                }
+                pivots.push(pivot);
+                y.push(right);
+            }
+            for i in (0..size).rev() {
+                let above = if i + 1 < size {
+                    off_diagonal[i] * y[i + 1]
+                } else {
+                    0.0
+                };
+                y[i] = (y[i] - above) / pivots[i];
+            }
+            Some(y)
+        };
+        let admissible = |shift: f64| {
+            solve(shift).filter(|y| {
+                let length = y.iter().fold(0.0_f64, |sum, value| sum.hypot(*value));
+                length <= steps.longest && 0.5 * steps.rate * length <= shift
+            })
+        };
+        if let Some(y) = admissible(0.0) {
+            return (y, true);
+        }
+        // A shift `ν` past Gershgorin's bound on `−λ_min` gives `‖y‖ ≤ γ/ν`, which the
+        // bound allows at this `ν`.
+        let reach = |i: usize| {
+            let before = if i > 0 {
+                off_diagonal[i - 1].abs()
+            } else {
+                0.0
+            };
+            before + off_diagonal.get(i).map_or(0.0, |next| next.abs()) - diagonal[i]
+        };
+        let mut high = (0..size).map(reach).fold(0.0, f64::max)
+            + (gamma / steps.longest).max((0.5 * steps.rate * gamma).sqrt());
+        // Its rounding can put that shift just short.
+        let mut step = loop {
+            match admissible(high) {
+                Some(y) => break y,
+                None if high.is_finite() => high *= 2.0,
+                None => return (vec![f64::NAN; size], false),
+            }
+        };
+        let mut low = 0.0;
+        loop {
+            let middle = 0.5 * (low + high);
+            if middle <= low || middle >= high {
+                return (step, false);
+            }
+            match admissible(middle) {
+                Some(y) => (high, step) = (middle, y),
+                None => low = middle,
+            }
+        }
+    }
+
+    /// The metric product `G(x)·a`.
+    fn metric_product<G: RiemannianGeometry + ?Sized>(
         geometry: &G,
         point: ArrayView1<'_, f64>,
         a: ArrayView1<'_, f64>,
-        b: ArrayView1<'_, f64>,
-    ) -> Result<f64, RiemannianTrustRegionError<G::Error>> {
+    ) -> Result<Array1<f64>, RiemannianTrustRegionError<G::Error>> {
         let product = geometry
-            .metric_product(point, b)
+            .metric_product(point, a)
             .map_err(RiemannianTrustRegionError::Callback)?;
         if product.len() != a.len() {
             return Err(RiemannianTrustRegionError::MetricProductLength {
@@ -21804,9 +21893,7 @@ mod riemannian {
                 got: product.len(),
             });
         }
-        Ok(a.iter()
-            .zip(product.iter())
-            .fold(0.0, |sum, (left, right)| sum + left * right))
+        Ok(product)
     }
 
     /// Metric norm `sqrt(aᵀ G(x) a)`, certified by [`certified_metric_norm`].
@@ -21815,10 +21902,7 @@ mod riemannian {
         point: ArrayView1<'_, f64>,
         a: ArrayView1<'_, f64>,
     ) -> Result<f64, RiemannianTrustRegionError<G::Error>> {
-        let product = geometry
-            .metric_product(point, a)
-            .map_err(RiemannianTrustRegionError::Callback)?;
-        certified_metric_norm(a, product.view())
+        certified_metric_norm(a, metric_product(geometry, point, a)?.view())
     }
 
     /// Certify `sqrt(aᵀ G a)` once the metric product `G a` is available.
@@ -21950,6 +22034,10 @@ mod riemannian {
                 Ok((0.5 * point.dot(&ax) - self.b.dot(&point), &ax - &self.b))
             }
 
+            fn value_band(&self) -> ValueBand {
+                ValueBand::representation()
+            }
+
             fn hessian_vector_product(
                 &mut self,
                 point: ArrayView1<'_, f64>,
@@ -21971,75 +22059,149 @@ mod riemannian {
         }
 
         fn solver(max_iter: usize) -> RiemannianTrustRegion {
-            // Exact small problems: every strict decrease is resolved.
             RiemannianTrustRegion {
                 radius: 1.0,
-                value_band: 0.0,
-                model_error: None,
+                resume: None,
+                basis_bytes: usize::MAX,
                 max_iter,
                 grad_tol: 1.0e-12,
                 stationarity_reference: None,
             }
         }
 
+        /// A function of one variable, given as its value, slope and bend, whose value at
+        /// a point carries `band` of it.
+        struct Curve<F, B> {
+            at: F,
+            band: B,
+            last: f64,
+        }
+
+        impl<F, B> RiemannianObjective<String> for Curve<F, B>
+        where
+            F: Fn(f64) -> (f64, f64, f64),
+            B: Fn(f64) -> ValueBand,
+        {
+            fn value_gradient(
+                &mut self,
+                point: ArrayView1<'_, f64>,
+            ) -> Result<(f64, Array1<f64>), String> {
+                self.last = point[0];
+                let (value, slope, _) = (self.at)(point[0]);
+                Ok((value, array![slope]))
+            }
+
+            fn value_band(&self) -> ValueBand {
+                (self.band)(self.last)
+            }
+
+            fn hessian_vector_product(
+                &mut self,
+                point: ArrayView1<'_, f64>,
+                tangent: ArrayView1<'_, f64>,
+            ) -> Result<Option<Array1<f64>>, String> {
+                Ok(Some(&tangent * (self.at)(point[0]).2))
+            }
+        }
+
+        /// The same error at every point.
+        fn same(band: ValueBand) -> impl Fn(f64) -> ValueBand {
+            move |_| band
+        }
+
+        /// Runs `solver` on a curve from `start`, and checks that the same run split into
+        /// single iterations takes the same steps.
+        fn along(
+            solver: RiemannianTrustRegion,
+            start: f64,
+            band: impl Fn(f64) -> ValueBand,
+            at: impl Fn(f64) -> (f64, f64, f64),
+        ) -> RiemannianTrustRegionTermination {
+            let mut curve = Curve {
+                at,
+                band,
+                last: start,
+            };
+            whole_and_in_pieces(&solver, &euclidean(1), &mut curve, array![start])
+        }
+
+        fn whole_and_in_pieces(
+            solver: &RiemannianTrustRegion,
+            geometry: &DiagonalMetric,
+            objective: &mut impl RiemannianObjective<String>,
+            start: Array1<f64>,
+        ) -> RiemannianTrustRegionTermination {
+            let whole = solver
+                .minimize(geometry, objective, start.view())
+                .expect("the trust region runs");
+            let mut piece = RiemannianTrustRegion {
+                max_iter: 0,
+                ..solver.clone()
+            }
+            .minimize(geometry, objective, start.view())
+            .expect("the trust region runs");
+            for _ in 0..whole.iterations {
+                piece = RiemannianTrustRegion {
+                    max_iter: 1,
+                    resume: Some(piece.steps),
+                    stationarity_reference: Some(piece.stationarity_reference),
+                    ..solver.clone()
+                }
+                .minimize(geometry, objective, piece.point.view())
+                .expect("the trust region runs");
+            }
+            assert_eq!(
+                piece.point, whole.point,
+                "a resumed run takes the same steps"
+            );
+            assert_eq!(piece.steps, whole.steps);
+            assert_eq!(piece.residual.to_bits(), whole.residual.to_bits());
+            assert_eq!(piece.resolution_limited, whole.resolution_limited);
+            whole
+        }
+
+        /// With room for one direction every step is the steepest one, with the exact length
+        /// on a quadratic: slower, but certified, at one Hessian product a step.
         #[test]
-        fn steihaug_steps_reach_the_minimizer_of_an_spd_quadratic() {
+        fn a_basis_of_one_direction_still_reaches_the_minimizer() {
             let mut objective = Quadratic {
                 a: array![[4.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 2.0]],
                 b: array![1.0, 2.0, -1.0],
                 curvature: true,
                 hessian_calls: 0,
             };
-            let termination = solver(200)
-                .minimize(&euclidean(3), &mut objective, array![0.0, 0.0, 0.0].view())
-                .expect("the trust region runs");
-            assert!(termination.certifies(), "{termination:?}");
-            // A x = b at x = (0, 1, −1).
-            for (got, want) in termination.point.iter().zip([0.0, 1.0, -1.0]) {
-                assert!((got - want).abs() < 1.0e-6, "got {got}, want {want}");
+            let termination = RiemannianTrustRegion {
+                basis_bytes: 0,
+                ..solver(200)
             }
+            .minimize(&euclidean(3), &mut objective, array![5.0, -3.0, 2.0].view())
+            .expect("the trust region runs");
+            assert!(termination.certifies(), "{termination:?}");
+            assert!(
+                objective.hessian_calls <= termination.iterations,
+                "{termination:?}"
+            );
         }
 
-        /// The termination is the whole resumable state: three iterations, then a
-        /// solve resumed from the reported point, radius, measured model error and
-        /// stationarity reference for five more, reach bit for bit the iterate and certificate
-        /// of eight uninterrupted iterations.
         #[test]
-        fn a_resume_from_the_termination_continues_the_same_solve() {
-            let objective = || Quadratic {
+        fn krylov_steps_reach_the_minimizer_of_an_spd_quadratic() {
+            let mut objective = Quadratic {
                 a: array![[4.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 2.0]],
                 b: array![1.0, 2.0, -1.0],
                 curvature: true,
                 hessian_calls: 0,
             };
-            let start = array![5.0, -3.0, 2.0];
-            let straight = RiemannianTrustRegion {
-                radius: 0.25,
-                ..solver(8)
-            }
-            .minimize(&euclidean(3), &mut objective(), start.view())
-            .expect("the trust region runs");
-            let first = RiemannianTrustRegion {
-                radius: 0.25,
-                ..solver(3)
-            }
-            .minimize(&euclidean(3), &mut objective(), start.view())
-            .expect("the trust region runs");
-            let resumed = RiemannianTrustRegion {
-                radius: first.radius,
-                model_error: first.model_error,
-                stationarity_reference: Some(first.stationarity_reference),
-                ..solver(5)
-            }
-            .minimize(&euclidean(3), &mut objective(), first.point.view())
-            .expect("the trust region runs");
-            assert_eq!(resumed.point, straight.point);
-            assert_eq!(resumed.radius.to_bits(), straight.radius.to_bits());
-            assert_eq!(resumed.residual.to_bits(), straight.residual.to_bits());
-            assert_eq!(
-                resumed.stationarity_reference.to_bits(),
-                straight.stationarity_reference.to_bits()
+            let termination = whole_and_in_pieces(
+                &solver(200),
+                &euclidean(3),
+                &mut objective,
+                array![5.0, -3.0, 2.0],
             );
+            assert!(termination.certifies(), "{termination:?}");
+            // A x = b at x = (0, 1, −1).
+            for (got, want) in termination.point.iter().zip([0.0, 1.0, -1.0]) {
+                assert!((got - want).abs() < 1.0e-6, "got {got}, want {want}");
+            }
         }
 
         /// A curved valley, `½k(y − x²)² + ½(x − 1)²` with `k = 1e4`: steps held to the
@@ -22060,6 +22222,9 @@ mod riemannian {
                     let slope = array![-2.0 * K * gap * x + x - 1.0, K * gap];
                     Ok(((value * 1.0e9).round() / 1.0e9, slope))
                 }
+                fn value_band(&self) -> ValueBand {
+                    ValueBand::measured(1.0e-9)
+                }
                 fn hessian_vector_product(
                     &mut self,
                     point: ArrayView1<'_, f64>,
@@ -22073,16 +22238,244 @@ mod riemannian {
                     Ok(Some(h.dot(&tangent)))
                 }
             }
-            let termination = RiemannianTrustRegion {
-                value_band: 1.0e-9,
+            let solver = RiemannianTrustRegion {
                 grad_tol: 1.0e-8,
                 stationarity_reference: Some(1.0),
                 ..solver(500)
-            }
-            .minimize(&euclidean(2), &mut Valley, array![0.0, 0.0].view())
-            .expect("the trust region runs");
+            };
+            let termination =
+                whole_and_in_pieces(&solver, &euclidean(2), &mut Valley, array![0.0, 0.0]);
             assert!(termination.certifies(), "{termination:?}");
-            assert!((termination.point[0] - 1.0).abs() < 1.0e-6, "{termination:?}");
+            assert!(
+                (termination.point[0] - 1.0).abs() < 1.0e-6,
+                "{termination:?}"
+            );
+        }
+
+        /// `1 + ½k(x − 1)² + h·S(x)` with `k = 1e-4` and a smooth step `S` from 0 at `from`
+        /// to 1 at `from + width`.
+        fn cliff(from: f64, width: f64, height: f64) -> impl Fn(f64) -> (f64, f64, f64) {
+            const K: f64 = 1.0e-4;
+            move |x| {
+                let t = ((x - from) / width).clamp(0.0, 1.0);
+                let step = t.powi(3) * (10.0 - 15.0 * t + 6.0 * t * t);
+                (
+                    1.0 + 0.5 * K * (x - 1.0).powi(2) + height * step,
+                    K * (x - 1.0) + height * 30.0 * t * t * (1.0 - t).powi(2) / width,
+                    K + height * 60.0 * t * (1.0 - t) * (1.0 - 2.0 * t) / (width * width),
+                )
+            }
+        }
+
+        /// From 0 the model sees no step and promises `k/2 = 5e-5` at `x = 1`, where the
+        /// gradient is zero; the values resolve `1e-3`.
+        fn past_the_step(height: f64) -> RiemannianTrustRegionTermination {
+            let solver = RiemannianTrustRegion {
+                radius: 2.0,
+                grad_tol: 1.0e-8,
+                ..solver(100)
+            };
+            let band = same(ValueBand::measured(1.0e-3));
+            along(solver, 0.0, band, cliff(0.2, 0.6, height))
+        }
+
+        #[test]
+        fn below_the_value_band_a_smaller_gradient_is_progress() {
+            let termination = past_the_step(0.0);
+            assert!(termination.certifies(), "{termination:?}");
+            assert!(
+                (termination.point[0] - 1.0).abs() < 1.0e-3,
+                "{termination:?}"
+            );
+        }
+
+        /// The same promise, but `x = 1` lies `1e-2` higher, ten times what the values
+        /// resolve. Its zero gradient must not buy that rise: the solve certifies on the
+        /// low side, where the foot of the step has a minimum of its own.
+        #[test]
+        fn a_smaller_gradient_does_not_buy_a_resolved_rise() {
+            let termination = past_the_step(1.0e-2);
+            assert!(termination.certifies(), "{termination:?}");
+            assert!(termination.point[0] < 0.5, "{termination:?}");
+        }
+
+        /// The first value reads `1.5e-2` too low, within the error of `2e-2` it declares, and
+        /// every later one is good to `1e-3`. The first one alone would hide the rise of
+        /// `5e-3` over the cliff; the values at its foot do not, so the solve ends there.
+        #[test]
+        fn a_poor_value_does_not_hide_a_rise_that_later_ones_resolve() {
+            let solver = RiemannianTrustRegion {
+                radius: 0.1,
+                grad_tol: 1.0e-8,
+                ..solver(100)
+            };
+            let band = |x: f64| ValueBand::measured(if x == 0.0 { 2.0e-2 } else { 1.0e-3 });
+            let at = cliff(0.12, 0.16, 5.0e-3);
+            let termination = along(solver, 0.0, band, move |x| {
+                let (value, slope, bend) = at(x);
+                (if x == 0.0 { value - 1.5e-2 } else { value }, slope, bend)
+            });
+            assert!(termination.certifies(), "{termination:?}");
+            assert!(
+                (termination.point[0] - 0.12).abs() < 1.0e-2,
+                "{termination:?}"
+            );
+        }
+
+        /// A slope of `9e-4` upwards whose gradient claims a descent that fades: each step
+        /// rises by less than the values resolve and has the smaller gradient. The rises
+        /// must not add up past what the lowest value and the last one resolve, also when
+        /// every iteration is a run of its own. The error grows with the value: a rise `r`
+        /// from 0 is hidden up to `r = 2a + r/4`, while the last two values would hide more.
+        #[test]
+        fn unresolved_rises_do_not_add_up() {
+            let band = ValueBand {
+                absolute: 2.5e-4,
+                relative: 0.25,
+            };
+            let termination = along(solver(60), 0.0, same(band), |x| {
+                let fading = 1.0e-3 * (-0.05 * x).exp();
+                (9.0e-4 * x, -fading, 0.05 * fading)
+            });
+            assert!(!termination.certifies(), "{termination:?}");
+            let rise = 9.0e-4 * termination.point[0];
+            assert!(rise > 0.0 && rise <= 5.0e-4 / 0.75, "{termination:?}");
+        }
+
+        /// A model that is exact, in numbers that round to themselves, still outgrows the
+        /// first radius.
+        #[test]
+        fn an_exact_model_is_not_held_to_the_first_radius() {
+            let band = same(ValueBand::exact());
+            let termination = along(solver(10), 100.0, band, |x| (x * x, 2.0 * x, 2.0));
+            assert!(termination.certifies(), "{termination:?}");
+        }
+
+        /// `f(x) = 1 − x + ½x² + 2x³ − 1.5x⁴`: the first model step from 0 is 1, a local
+        /// maximum with `f(1) = f(0)` and a zero gradient. The model promised `½`, which the
+        /// values resolve, so the smaller gradient does not count. The minimum below it is
+        /// `x = 1/√6`.
+        #[test]
+        fn a_maximum_of_equal_height_is_not_an_optimum() {
+            let band = same(ValueBand::representation());
+            let termination = along(solver(100), 0.0, band, |x| {
+                (
+                    1.0 + x * (-1.0 + x * (0.5 + x * (2.0 - 1.5 * x))),
+                    -1.0 + x * (1.0 + x * (6.0 - 6.0 * x)),
+                    1.0 + x * (12.0 - 18.0 * x),
+                )
+            });
+            assert!(termination.certifies(), "{termination:?}");
+            assert!((termination.point[0] - 6.0_f64.sqrt().recip()).abs() < 1.0e-6);
+        }
+
+        /// `f(x) = eˣ − 2x` from −5. A first step of the whole radius overshoots, to a value
+        /// near `e⁹⁵` or past the largest number: the error rate it shows holds there and
+        /// not near the minimum `ln 2`.
+        #[test]
+        fn a_huge_overshoot_does_not_stop_the_solve() {
+            for radius in [1.0, 20.0, 100.0, 1000.0] {
+                let solver = RiemannianTrustRegion {
+                    radius,
+                    ..solver(100)
+                };
+                let band = same(ValueBand::representation());
+                let termination = along(solver, -5.0, band, |x| {
+                    (x.exp() - 2.0 * x, x.exp() - 2.0, x.exp())
+                });
+                assert!(termination.certifies(), "radius {radius}: {termination:?}");
+                assert!((termination.point[0] - 2.0_f64.ln()).abs() < 1.0e-9);
+            }
+        }
+
+        /// A kink at 0, whose large error rate comes along to a slope of `1e-4` that steepens
+        /// to the minimum at `x = 50`. With values good to `1e-6` a step of the kink's length
+        /// shows nothing there, and only a longer one does.
+        #[test]
+        fn a_step_too_short_to_resolve_is_lengthened() {
+            for band in [1.0e-6, 1.0e-12] {
+                let solver = RiemannianTrustRegion {
+                    grad_tol: 1.0e-8,
+                    ..solver(100)
+                };
+                let carried = same(ValueBand::measured(5.0 * band));
+                let termination = along(solver, -0.5, carried, |x| {
+                    let z = (x / 0.01).clamp(-700.0, 700.0);
+                    let side = (1.0 + z.exp()).recip();
+                    let foot = if z > -30.0 {
+                        -0.01 * (-z).exp().ln_1p()
+                    } else {
+                        0.01 * z
+                    };
+                    let slope = 1.0e-4 * (1.0 + x * (0.04 - 1.2e-3 * x));
+                    (
+                        5.0 - foot - 1.0e-4 * x * (1.0 + x * (0.02 - 4.0e-4 * x)),
+                        -side - slope,
+                        side * (1.0 - side) / 0.01 - 1.0e-4 * (0.04 - 2.4e-3 * x),
+                    )
+                });
+                assert!(termination.certifies(), "band {band}: {termination:?}");
+                assert!(
+                    (termination.point[0] - 50.0).abs() < 1.0e-2,
+                    "{termination:?}"
+                );
+            }
+        }
+
+        /// `f(x, y) = ¼x⁴ − ½x² + ½y²` from a point almost on the ridge `x = 0` of its
+        /// saddle: the indefinite model has no minimizer, and its step has to leave along
+        /// the falling direction, which the gradient hardly shows.
+        #[test]
+        fn an_indefinite_model_leaves_the_ridge() {
+            struct Saddle;
+            impl RiemannianObjective<String> for Saddle {
+                fn value_gradient(
+                    &mut self,
+                    point: ArrayView1<'_, f64>,
+                ) -> Result<(f64, Array1<f64>), String> {
+                    let (x, y) = (point[0], point[1]);
+                    let value = 0.25 * x.powi(4) - 0.5 * x * x + 0.5 * y * y;
+                    Ok((value, array![x.powi(3) - x, y]))
+                }
+                fn value_band(&self) -> ValueBand {
+                    ValueBand::representation()
+                }
+                fn hessian_vector_product(
+                    &mut self,
+                    point: ArrayView1<'_, f64>,
+                    tangent: ArrayView1<'_, f64>,
+                ) -> Result<Option<Array1<f64>>, String> {
+                    let bend = 3.0 * point[0] * point[0] - 1.0;
+                    Ok(Some(array![bend * tangent[0], tangent[1]]))
+                }
+            }
+            let termination = whole_and_in_pieces(
+                &solver(100),
+                &euclidean(2),
+                &mut Saddle,
+                array![1.0e-3, 0.5],
+            );
+            assert!(termination.certifies(), "{termination:?}");
+            assert!(
+                (termination.point[0] - 1.0).abs() < 1.0e-6,
+                "{termination:?}"
+            );
+        }
+
+        #[test]
+        fn a_curvature_that_is_not_a_number_is_refused() {
+            let mut curve = Curve {
+                at: |x: f64| (0.5 * x * x, x, f64::NAN),
+                band: same(ValueBand::representation()),
+                last: 3.0,
+            };
+            let error = solver(10)
+                .minimize(&euclidean(1), &mut curve, array![3.0].view())
+                .expect_err("no step can come from a curvature that is not a number");
+            assert!(matches!(
+                error,
+                RiemannianTrustRegionError::NonFiniteCurvature
+            ));
         }
 
         #[test]
@@ -22121,6 +22514,10 @@ mod riemannian {
                 ) -> Result<(f64, Array1<f64>), String> {
                     assert_eq!(point.len(), 1);
                     Ok((0.0, array![f64::NAN]))
+                }
+
+                fn value_band(&self) -> ValueBand {
+                    ValueBand::representation()
                 }
 
                 fn hessian_vector_product(
@@ -22179,37 +22576,24 @@ mod riemannian {
         }
 
         /// `f(x) = x⁴ + x²`, whose quadratic model is wrong away from the minimum, from
-        /// `x = 3` with a first radius far too large and the value band of float64: the
-        /// measured model error shrinks the radius to steps that decrease `f`, and the
-        /// solve certifies at the minimum with no step constant declared.
+        /// `x = 3` with a first radius far too large and the value band of float64: failed
+        /// trials and the measured model error shorten the steps until they decrease `f`, and
+        /// the solve certifies at the minimum.
         #[test]
-        fn a_quartic_is_minimized_with_radii_from_the_measured_model_error() {
-            struct Quartic;
-            impl RiemannianObjective<String> for Quartic {
-                fn value_gradient(
-                    &mut self,
-                    point: ArrayView1<'_, f64>,
-                ) -> Result<(f64, Array1<f64>), String> {
-                    let x = point[0];
-                    Ok((x.powi(4) + x * x, array![4.0 * x.powi(3) + 2.0 * x]))
-                }
-                fn hessian_vector_product(
-                    &mut self,
-                    point: ArrayView1<'_, f64>,
-                    tangent: ArrayView1<'_, f64>,
-                ) -> Result<Option<Array1<f64>>, String> {
-                    let x = point[0];
-                    Ok(Some(array![(12.0 * x * x + 2.0) * tangent[0]]))
-                }
-            }
-            let termination = RiemannianTrustRegion {
+        fn a_quartic_is_minimized_from_a_first_radius_far_too_large() {
+            let solver = RiemannianTrustRegion {
                 radius: 100.0,
-                value_band: f64::EPSILON,
                 grad_tol: 1.0e-6,
                 ..solver(200)
-            }
-            .minimize(&euclidean(1), &mut Quartic, array![3.0].view())
-            .expect("the trust region runs");
+            };
+            let band = same(ValueBand::representation());
+            let termination = along(solver, 3.0, band, |x| {
+                (
+                    x.powi(4) + x * x,
+                    4.0 * x.powi(3) + 2.0 * x,
+                    12.0 * x * x + 2.0,
+                )
+            });
             assert!(termination.certifies(), "{termination:?}");
             // The certificate is relative to the first gradient (114): |f'(x)| = |4x³ + 2x|
             // at most 1.14e-4 puts x within 5.7e-5 of the minimum.
