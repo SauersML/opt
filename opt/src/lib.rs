@@ -3755,6 +3755,9 @@ const BACKTRACKING_MAX_ATTEMPTS: usize = 50;
 /// trust-region share this constant — both drive a rho test that is
 /// vulnerable to the same noise floor.
 const ARC_NUMERICAL_CONV_FACTOR: f64 = 16.0;
+/// The shortest step, as a fraction of a poor one, that the poor trial's value may
+/// send ARC to next: the lower safeguard of Dennis and Schnabel's backtracking.
+const ARC_SHORTEST_NEXT_STEP: f64 = 0.1;
 
 /// How far the computed cubic-model gradient at the represented step `s̃` can
 /// sit from the gradient the subproblem certified at its own step `s`, from
@@ -8234,6 +8237,12 @@ impl ArcCore {
             let value_error = 2.0 * usable_band(noise_floor.max(objective_band));
             let decrease = f_k - f_trial;
             let accepted = rho >= self.eta1 || decrease > value_error;
+            // Along this step the cubic model has its minimum at the fraction `t` of it
+            // for `sigma = (−g·s − t·sᵀHs)/(t²·|s|³)`.
+            let t = ARC_SHORTEST_NEXT_STEP;
+            let curvature = s_trial.dot(&h_model.dot(&s_trial));
+            let sigma_of_shortest_step =
+                (-g_proj_k.dot(&s_trial) - t * curvature) / (t * t * s_norm.powi(3));
             // Observer notification for the accept/reject decision.
             // Mirrors the per-step hooks already wired into
             // `NewtonTrustRegionCore::run`. `trust_radius` is `None`
@@ -8308,14 +8317,19 @@ impl ArcCore {
                 // needed: with `sigma + 3·(denom − decrease)/|s|³` it would have
                 // predicted exactly that value. Where the Hessian is Lipschitz with
                 // constant `L`, that is at most `L/2`. A shortfall within the value
-                // error says nothing about the model.
+                // error says nothing about the model, and one read off a wall far from
+                // here says little about it nearby: unlimited, it would make the next
+                // step so short that its decrease is lost in the value error.
                 let shortfall = denom - decrease;
                 let observed = if shortfall > value_error {
                     self.sigma + 3.0 * shortfall / s_norm.powi(3)
                 } else {
                     self.sigma
                 };
-                self.sigma = observed.max(self.sigma * self.gamma2).min(self.sigma_max);
+                self.sigma = observed
+                    .min(sigma_of_shortest_step)
+                    .max(self.sigma * self.gamma2)
+                    .min(self.sigma_max);
             } else {
                 // Numerically pathological ratio: use the stronger growth factor.
                 self.sigma = (self.sigma * self.gamma3).min(self.sigma_max);
@@ -19660,7 +19674,11 @@ mod tests {
             0.0,
             1e-6,
         );
-        assert!((solution.final_point[0] - 32.0).abs() < 1e-4, "{}", solution.final_point[0]);
+        assert!(
+            (solution.final_point[0] - 32.0).abs() < 1e-4,
+            "{}",
+            solution.final_point[0]
+        );
         let (accepted, first) = decisions.first().expect("a decided step");
         assert!(
             *accepted
@@ -19669,7 +19687,10 @@ mod tests {
             "the first trial gains less than a tenth of its promise and is kept: {first:?}"
         );
         for (accepted, info) in &decisions {
-            assert!(*accepted || info.actual_decrease < 1e-9, "a better trial was lost: {info:?}");
+            assert!(
+                *accepted || info.actual_decrease < 1e-9,
+                "a better trial was lost: {info:?}"
+            );
         }
         assert!(decisions.len() <= 12, "{} trials", decisions.len());
     }
@@ -19686,11 +19707,51 @@ mod tests {
             0.0,
             1e-6,
         );
-        assert!((solution.final_point[0] - 20.0).abs() < 1e-4, "{}", solution.final_point[0]);
+        assert!(
+            (solution.final_point[0] - 20.0).abs() < 1e-4,
+            "{}",
+            solution.final_point[0]
+        );
         let ((first_kept, first), (second_kept, second)) = (&decisions[0], &decisions[1]);
         assert!(!first_kept && first.actual_decrease < -19.0, "{first:?}");
         assert!(*second_kept && second.step_norm < 40.0, "{second:?}");
         assert!(decisions.len() <= 14, "{} trials", decisions.len());
+    }
+
+    /// A corner at 30 before a wall `exp(5(x − 35))`: the first trial, at the bound, reads
+    /// `1e52`. A `sigma` that explains this value allows only steps whose decrease is lost
+    /// in the value error, and the run ended at 0 with the gradient at its full size.
+    #[test]
+    fn a_value_far_up_a_wall_does_not_end_the_arc_run() {
+        let corner_and_wall = |x: &Array1<f64>| {
+            let u = x[0] - 30.0;
+            let r = (1.0 + u * u).sqrt();
+            let wall = (5.0 * (x[0] - 35.0)).exp();
+            (
+                1000.0 + 0.01 * (r + wall),
+                array![0.01 * (u / r + 5.0 * wall)],
+                array![[0.01 * (r.powi(-3) + 25.0 * wall)]],
+            )
+        };
+        for bands in [Some(uniform_bands(1e-9, 1e-14, 1e-14)), None] {
+            let (solution, decisions) = arc_with_decisions(
+                BandedSecondOrder {
+                    inner: corner_and_wall,
+                    bands,
+                },
+                0.0,
+                1e-6,
+            );
+            let (accepted, first) = decisions.first().expect("a decided step");
+            assert!(!accepted && first.actual_decrease < -1e50, "{first:?}");
+            assert!(
+                (solution.final_point[0] - 30.0).abs() < 1e-2,
+                "stopped at {} ({})",
+                solution.final_point[0],
+                solution.termination
+            );
+            assert!(decisions.len() <= 12, "{} trials", decisions.len());
+        }
     }
 
     /// The run returned its first trial, the minimum at `0`, without asking the
