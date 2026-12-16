@@ -1101,8 +1101,10 @@ fn usable_band(objective_band: f64) -> f64 {
 ///
 /// A stationary trial that is resolvably worse is another critical point, such
 /// as a plateau the step overshot onto. A trial-point stationarity exit leaves
-/// it to the ratio test, which rejects it, and the search goes on from the
-/// incumbent.
+/// it to the ratio test. That test rejects a clear rise, and the search goes on
+/// from the incumbent. It can still accept a rise within its own, wider slack
+/// ([`noise_tolerant_slack`]), and the next iteration then certifies the point
+/// as its incumbent.
 fn resolvably_worse(f_incumbent: f64, f_trial: f64, objective_band: f64) -> bool {
     let rise = f_trial - f_incumbent;
     rise.is_nan() || rise > 2.0 * usable_band(objective_band)
