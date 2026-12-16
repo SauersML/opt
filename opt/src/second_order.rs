@@ -184,8 +184,10 @@ fn shifted_newton_predicted_decrease(
 /// is not a finite positive resolution.
 #[must_use]
 pub fn unresolvable_curvature_magnitude(alpha_max: f64, objective_resolution: f64) -> Option<f64> {
-    if !(alpha_max.is_finite() && alpha_max > 0.0)
-        || !(objective_resolution.is_finite() && objective_resolution > 0.0)
+    if !(alpha_max.is_finite()
+        && alpha_max > 0.0
+        && objective_resolution.is_finite()
+        && objective_resolution > 0.0)
     {
         return None;
     }

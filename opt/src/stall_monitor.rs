@@ -632,7 +632,7 @@ impl<C: Clone> StallMonitor<C> {
     /// Fold one trial refused before it produced a finite criterion value,
     /// proposed by a step whose model predicted `predicted_decrease`.
     ///
-    /// A refusal that stalls ([`Self::refusal_stalls`]) is decided at the
+    /// A refusal that stalls (`refusal_stalls`) is decided at the
     /// incumbent exactly as a stalled step is; one that does not reaches no
     /// verdict, however many come. Before any incumbent there is nothing to stop
     /// at. At a strict-saddle incumbent the refusal says only that the solver's
