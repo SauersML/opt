@@ -8225,9 +8225,15 @@ impl ArcCore {
             // `noise_tolerant_ratio`).
             let rho = noise_tolerant_ratio(f_k - f_trial, denom, objective_band, self.eta2);
             model_failure_streak = 0;
-            // ARC accept/reject decision:
-            // accept trial point iff rho >= eta1.
-            let accepted = rho >= self.eta1;
+            // Two decisions. The trial is kept when the ratio is good, or when its
+            // value is lower by more than two evaluations can differ by: a step that
+            // gains less than its model promised is still a better point. The ratio
+            // alone decides `sigma` below. Each trial kept for its value lowers the
+            // objective by more than that error, so an objective bounded below has
+            // finitely many of them, and after the last one the run is classical ARC.
+            let value_error = 2.0 * usable_band(noise_floor.max(objective_band));
+            let decrease = f_k - f_trial;
+            let accepted = rho >= self.eta1 || decrease > value_error;
             // Observer notification for the accept/reject decision.
             // Mirrors the per-step hooks already wired into
             // `NewtonTrustRegionCore::run`. `trust_radius` is `None`
@@ -8239,7 +8245,7 @@ impl ArcCore {
                     iter: k,
                     step_norm: s_norm,
                     predicted_decrease: denom,
-                    actual_decrease: f_k - f_trial,
+                    actual_decrease: decrease,
                     trust_radius: None,
                     regularization: Some(self.sigma),
                     line_search_step: None,
@@ -8291,14 +8297,25 @@ impl ArcCore {
                 }
             }
 
-            // Canonical ARC sigma update:
+            // ARC sigma update by the ratio, whether or not the trial was kept:
             // very successful -> decrease; successful -> keep; unsuccessful -> increase.
             if rho >= self.eta2 {
                 self.sigma = (self.sigma * self.gamma1).max(self.sigma_min);
             } else if rho >= self.eta1 {
                 self.sigma = self.sigma.max(self.sigma_min);
             } else if rho.is_finite() {
-                self.sigma = (self.sigma * self.gamma2).min(self.sigma_max);
+                // The trial's own value says how much more cubic term the model
+                // needed: with `sigma + 3·(denom − decrease)/|s|³` it would have
+                // predicted exactly that value. Where the Hessian is Lipschitz with
+                // constant `L`, that is at most `L/2`. A shortfall within the value
+                // error says nothing about the model.
+                let shortfall = denom - decrease;
+                let observed = if shortfall > value_error {
+                    self.sigma + 3.0 * shortfall / s_norm.powi(3)
+                } else {
+                    self.sigma
+                };
+                self.sigma = observed.max(self.sigma * self.gamma2).min(self.sigma_max);
             } else {
                 // Numerically pathological ratio: use the stronger growth factor.
                 self.sigma = (self.sigma * self.gamma3).min(self.sigma_max);
@@ -19589,6 +19606,62 @@ mod tests {
             1e-6,
         );
         assert_the_plateau_was_left_for_the_well(&solution, &decisions);
+    }
+
+    /// `sqrt(1 + (x − a)²)`: almost straight far from its minimum, so the first model,
+    /// with next to no curvature and no cubic term, runs to the bound at 60.
+    fn rounded_corner(a: f64) -> impl FnMut(&Array1<f64>) -> (f64, Array1<f64>, Array2<f64>) {
+        move |x| {
+            let u = x[0] - a;
+            let f = (1.0 + u * u).sqrt();
+            (f, array![u / f], array![[f.powi(-3)]])
+        }
+    }
+
+    /// From 0 with the corner at 32 the first trial, at the bound, gains 4 where the model
+    /// promised 60. ARC used to throw it away and evaluate the same clipped point again
+    /// while `sigma` doubled: 36 trials, 16 of the rejected ones better than the incumbent.
+    #[test]
+    fn arc_keeps_a_trial_that_gains_less_than_its_model_promised() {
+        let (solution, decisions) = arc_with_decisions(
+            BandedSecondOrder {
+                inner: rounded_corner(32.0),
+                bands: None,
+            },
+            0.0,
+            1e-6,
+        );
+        assert!((solution.final_point[0] - 32.0).abs() < 1e-4, "{}", solution.final_point[0]);
+        let (accepted, first) = decisions.first().expect("a decided step");
+        assert!(
+            *accepted
+                && first.actual_decrease > 3.0
+                && first.actual_decrease < 0.1 * first.predicted_decrease,
+            "the first trial gains less than a tenth of its promise and is kept: {first:?}"
+        );
+        for (accepted, info) in &decisions {
+            assert!(*accepted || info.actual_decrease < 1e-9, "a better trial was lost: {info:?}");
+        }
+        assert!(decisions.len() <= 12, "{} trials", decisions.len());
+    }
+
+    /// With the corner at 20 the same first trial is worse by 20 and is rejected. Its value
+    /// sets `sigma`, so the next trial lies inside the box instead of on the same bound.
+    #[test]
+    fn arc_sets_sigma_from_the_value_of_a_rejected_trial() {
+        let (solution, decisions) = arc_with_decisions(
+            BandedSecondOrder {
+                inner: rounded_corner(20.0),
+                bands: None,
+            },
+            0.0,
+            1e-6,
+        );
+        assert!((solution.final_point[0] - 20.0).abs() < 1e-4, "{}", solution.final_point[0]);
+        let ((first_kept, first), (second_kept, second)) = (&decisions[0], &decisions[1]);
+        assert!(!first_kept && first.actual_decrease < -19.0, "{first:?}");
+        assert!(*second_kept && second.step_norm < 40.0, "{second:?}");
+        assert!(decisions.len() <= 14, "{} trials", decisions.len());
     }
 
     /// The same run on samples that state their rounding bands, where the
