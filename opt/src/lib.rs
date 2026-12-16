@@ -19608,6 +19608,35 @@ mod tests {
         assert_the_plateau_was_left_for_the_well(&solution, &decisions);
     }
 
+    /// The same run on samples that state their rounding bands, where the
+    /// decrement verdict and not the gradient tolerance certifies.
+    #[test]
+    fn arc_does_not_converge_on_a_certified_trial_above_the_incumbent() {
+        let (solution, decisions) = arc_with_decisions(
+            BandedSecondOrder {
+                inner: well_below_a_plateau,
+                bands: Some(uniform_bands(1e-12, 1e-16, 1e-14)),
+            },
+            -0.5,
+            1e-6,
+        );
+        assert_the_plateau_was_left_for_the_well(&solution, &decisions);
+    }
+
+    /// The matrix-free trust region takes the same first step onto the plateau.
+    #[test]
+    fn matrix_free_does_not_converge_on_a_stationary_trial_above_the_incumbent() {
+        let (solution, decisions) = matrix_free_with_decisions(
+            BandedSecondOrder {
+                inner: well_below_a_plateau,
+                bands: None,
+            },
+            -0.5,
+            1e-6,
+        );
+        assert_the_plateau_was_left_for_the_well(&solution, &decisions);
+    }
+
     /// `sqrt(1 + (x − a)²)`: almost straight far from its minimum, so the first model,
     /// with next to no curvature and no cubic term, runs to the bound at 60.
     fn rounded_corner(a: f64) -> impl FnMut(&Array1<f64>) -> (f64, Array1<f64>, Array2<f64>) {
@@ -19662,35 +19691,6 @@ mod tests {
         assert!(!first_kept && first.actual_decrease < -19.0, "{first:?}");
         assert!(*second_kept && second.step_norm < 40.0, "{second:?}");
         assert!(decisions.len() <= 14, "{} trials", decisions.len());
-    }
-
-    /// The same run on samples that state their rounding bands, where the
-    /// decrement verdict and not the gradient tolerance certifies.
-    #[test]
-    fn arc_does_not_converge_on_a_certified_trial_above_the_incumbent() {
-        let (solution, decisions) = arc_with_decisions(
-            BandedSecondOrder {
-                inner: well_below_a_plateau,
-                bands: Some(uniform_bands(1e-12, 1e-16, 1e-14)),
-            },
-            -0.5,
-            1e-6,
-        );
-        assert_the_plateau_was_left_for_the_well(&solution, &decisions);
-    }
-
-    /// The matrix-free trust region takes the same first step onto the plateau.
-    #[test]
-    fn matrix_free_does_not_converge_on_a_stationary_trial_above_the_incumbent() {
-        let (solution, decisions) = matrix_free_with_decisions(
-            BandedSecondOrder {
-                inner: well_below_a_plateau,
-                bands: None,
-            },
-            -0.5,
-            1e-6,
-        );
-        assert_the_plateau_was_left_for_the_well(&solution, &decisions);
     }
 
     /// The run returned its first trial, the minimum at `0`, without asking the
