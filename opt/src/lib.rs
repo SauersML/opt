@@ -13973,6 +13973,39 @@ mod tests {
         assert_eq!(*refused.borrow(), [10.0]);
     }
 
+    /// A point whose value is fine and whose gradient is refused isn't evaluated again either.
+    #[test]
+    fn a_refused_gradient_is_not_asked_again() {
+        struct WithoutGradient {
+            calls: usize,
+        }
+        impl ZerothOrderObjective for WithoutGradient {
+            fn eval_cost(&mut self, _: &Array1<f64>) -> Result<f64, ObjectiveEvalError> {
+                self.calls += 1;
+                Ok(2.0)
+            }
+        }
+        impl FirstOrderObjective for WithoutGradient {
+            fn eval_grad(
+                &mut self,
+                _: &Array1<f64>,
+            ) -> Result<FirstOrderSample, ObjectiveEvalError> {
+                self.calls += 1;
+                Err(ObjectiveEvalError::recoverable("no gradient here"))
+            }
+        }
+        let mut objective = WithoutGradient { calls: 0 };
+        let mut cache = super::FirstOrderCache::new(1);
+        let (x, mut values, mut gradients) = (array![1.0], 0, 0);
+        for _ in 0..3 {
+            let value = cache.eval_cost(&mut objective, &x, &mut values);
+            assert_eq!(value.expect("the value is fine"), 2.0);
+            let sample = cache.eval_cost_grad(&mut objective, &x, &mut values, &mut gradients);
+            assert!(sample.expect_err("the gradient is refused").is_recoverable());
+        }
+        assert_eq!(objective.calls, 2);
+    }
+
     /// After the first step every further point is refused. With one parameter a fresh start is the
     /// same search again, so there is none.
     #[test]
