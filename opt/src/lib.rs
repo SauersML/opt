@@ -8651,6 +8651,14 @@ impl BfgsCore {
         }
     }
 
+    /// Keeps `found` if it is lower than what the run has kept. A failed search and the
+    /// refinement inside it each know only the points of their own.
+    fn keep_lowest(&mut self, found: ProbeBest) {
+        if found.f.is_finite() && self.global_best.as_ref().is_none_or(|kept| found.f < kept.f) {
+            self.global_best = Some(found);
+        }
+    }
+
     #[inline]
     fn update_no_improve_streak(&mut self, rel_impr: f64) -> bool {
         if rel_impr <= self.tol_f_rel {
@@ -12771,8 +12779,8 @@ where
                 func_evals,
                 grad_evals,
             );
-            if r.is_err() && best.f.is_finite() {
-                core.global_best = Some(best.clone());
+            if r.is_err() {
+                core.keep_lowest(best);
             }
             return r;
         }
@@ -12848,8 +12856,8 @@ where
                 func_evals,
                 grad_evals,
             );
-            if r.is_err() && best.f.is_finite() {
-                core.global_best = Some(best.clone());
+            if r.is_err() {
+                core.keep_lowest(best);
             }
             return r;
         }
@@ -12913,8 +12921,8 @@ where
                 func_evals,
                 grad_evals,
             );
-            if r.is_err() && best.f.is_finite() {
-                core.global_best = Some(best.clone());
+            if r.is_err() {
+                core.keep_lowest(best);
             }
             return r;
         }
@@ -12927,9 +12935,7 @@ where
         alpha_i *= 2.0;
     }
 
-    if best.f.is_finite() {
-        core.global_best = Some(best);
-    }
+    core.keep_lowest(best);
     // Probing grid before declaring failure
     if alpha_i > 0.0
         && let Some((a, f, g, kind)) = probe_alphas(
@@ -13214,9 +13220,7 @@ where
     }
 
     // Stash best seen during backtracking
-    if best.f.is_finite() {
-        core.global_best = Some(best);
-    }
+    core.keep_lowest(best);
     Err(LineSearchError::MaxAttempts {
         attempts: max_attempts,
         func_evals,
@@ -13710,9 +13714,7 @@ where
     ) {
         return Ok((a, f, g, func_evals, grad_evals, kind));
     }
-    if best.f.is_finite() {
-        core.global_best = Some(best);
-    }
+    core.keep_lowest(best);
     Err(LineSearchError::MaxAttempts {
         attempts: max_zoom_attempts,
         func_evals,
@@ -16099,6 +16101,33 @@ mod tests {
 
         core.local_mode = true;
         assert!(!core.accept_gll_nonmonotone(fmax, gk_ts, f_trial));
+    }
+
+    /// `|x - 1.3|` has the slope 1 on both sides, so no step meets the curvature condition. The
+    /// refinement comes much closer to the minimum than the trials before it.
+    #[test]
+    fn a_failed_line_search_keeps_the_lowest_point_of_its_refinement() {
+        let wedge = |x: &Array1<f64>| {
+            let distance = x[0] - 1.3;
+            (distance.abs(), array![distance.signum()])
+        };
+        let start = array![0.0];
+        let (value, gradient) = wedge(&start);
+        let mut core = super::BfgsCore::new(start.clone());
+        let outcome = super::line_search(
+            &mut core,
+            &mut bfgs_oracle(wedge),
+            &mut super::FirstOrderCache::new(1),
+            &start,
+            &array![1.0],
+            value,
+            &gradient,
+            1e-4,
+            0.9,
+        );
+        assert!(outcome.is_err(), "no point of the wedge has a smaller slope");
+        let kept = core.global_best.expect("a point below the start was evaluated");
+        assert!(kept.f < 0.05, "kept {} at {}", kept.f, kept.x[0]);
     }
 
     #[test]
