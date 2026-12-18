@@ -1,7 +1,7 @@
 //! Caller-fed stall monitor for an outer optimization loop.
 //!
 //! [`StallMonitor`] owns the part of a stalled-search decision that belongs to
-//! the optimizer and to no particular objective: the monotone incumbent, the
+//! the optimizer and to no particular objective: the incumbent, the
 //! stall rule that judges each step on its own resolution, the escape granted
 //! when a stall's incumbent still carries resolvable descent, the bit-identity
 //! replay cut that ends escapes, the progress licence that ends a stall buying
@@ -517,8 +517,11 @@ impl<C: Clone> StallMonitor<C> {
     /// Returns `Continue` while the search makes resolved progress or adapts (see
     /// the module docs), and otherwise decides the stall at the incumbent. A
     /// sample inside the band at its own value is stalled whatever its decrease:
-    /// progress pinned at a bound is not feasible descent. The first finite
-    /// trusted sample is the first incumbent and reaches no verdict.
+    /// progress pinned at a bound is not feasible descent. The first finite trusted
+    /// sample is the first incumbent and reaches no verdict.
+    ///
+    /// A sample becomes the incumbent when its value is lower, or when its projected
+    /// gradient is smaller and its value is not resolvably higher.
     ///
     /// A stall at a strict-saddle incumbent grants an escape (flagged for
     /// [`Self::take_strict_saddle_refusal`]) unless it would replay the previous
@@ -541,7 +544,12 @@ impl<C: Clone> StallMonitor<C> {
         let first = !self.best_value.is_finite();
         let resolution_pair = self.best_resolution + resolution;
         let resolved = resolvably_below(self.best_value, self.best_resolution, value, resolution);
-        if value < self.best_value {
+        let stationary_at_value = grad_norm.is_finite() && grad_norm <= self.band(value);
+        // Near an optimum rounding decides which of two values is the lower one, so a value
+        // that is not resolvably higher does not keep a more stationary point out.
+        let contracted = grad_norm < self.best_grad_norm
+            && !resolvably_below(value, resolution, self.best_value, self.best_resolution);
+        if value < self.best_value || contracted {
             self.adopt(&sample, staged_payload);
             self.publish_best_so_far();
         }
@@ -549,7 +557,6 @@ impl<C: Clone> StallMonitor<C> {
             self.restart_recent(point, value);
             return StallVerdict::Continue;
         }
-        let stationary_at_value = grad_norm.is_finite() && grad_norm <= self.band(value);
         if !stationary_at_value && resolved {
             self.window_trials.clear();
             self.stuck_escapes = 0;
@@ -903,6 +910,35 @@ mod tests {
         let exit = stall.exit().expect("published");
         assert!(exit.converged);
         assert_eq!(exit.point, a);
+    }
+
+    /// Values that rounding alone separates do not order two points: the one with the
+    /// smaller gradient is the incumbent, and that contraction licenses the search to go on.
+    #[test]
+    fn a_smaller_gradient_at_the_same_value_takes_the_incumbents_place() {
+        let (a, b, c) = (array![0.0], array![0.1], array![0.2]);
+        let mut stall = monitor();
+        stall.observe(sample(&a, 1.0, 3.0 * BAND), 0.0);
+        assert!(stall.license_continuation());
+        let verdict = stall.observe(sample(&b, 1.0 + RESOLUTION, 2.0 * BAND), 0.0);
+        assert!(matches!(verdict, StallVerdict::Escape { .. }), "{verdict:?}");
+        assert_eq!(stall.best_point(), Some(&b));
+        assert!(stall.license_continuation());
+        assert_eq!(
+            stall.observe(sample(&c, 1.0 + 2.0 * RESOLUTION, 0.5 * BAND), 0.0),
+            StallVerdict::Converged
+        );
+        assert_eq!(stall.exit().expect("published").point, c);
+    }
+
+    #[test]
+    fn a_smaller_gradient_at_a_resolvably_higher_value_does_not() {
+        let (a, b) = (array![0.0], array![0.1]);
+        let mut stall = monitor();
+        stall.observe(sample(&a, 1.0, 2.0 * BAND), 0.0);
+        let verdict = stall.observe(sample(&b, 1.0 + 3.0 * RESOLUTION, 0.5 * BAND), 0.0);
+        assert!(matches!(verdict, StallVerdict::Escape { .. }), "{verdict:?}");
+        assert_eq!(stall.best_point(), Some(&a));
     }
 
     /// A step that buys no resolved progress while its model promised a resolvable
