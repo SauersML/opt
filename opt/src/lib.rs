@@ -15641,7 +15641,9 @@ mod tests {
             .expect("the bracket [1, 2] holds a minimum");
             assert!(matches!(kind, super::AcceptKind::StrongWolfe), "{minimum}: {kind:?}");
             assert!((alpha - minimum).abs() < 0.05, "{minimum}: the step is {alpha}");
-            assert!(evaluations <= 8, "{minimum}: {evaluations} evaluations");
+            // Two trials bracket the minimum and at most four narrow it. A lower trial is evaluated
+            // twice, first its value and then its value with the gradient.
+            assert!(evaluations <= 12, "{minimum}: {evaluations} evaluations");
         }
     }
 
