@@ -13674,28 +13674,22 @@ where
                 return Ok((alpha_j, f_j, g_j, func_evals, grad_evals, kind));
             }
 
-            // The minimum is bracketed by a point with a negative derivative
-            // (alpha_lo) and a point with a positive derivative (alpha_j).
-            if g_j_dot_d >= -core.gradient_band.directional(g_proj_k, d_k) {
-                // The new point has a positive derivative and a lower function value,
-                // so it becomes the new best (low) point and the old low becomes high.
+            // The bracket holds a minimum as long as the function falls from its lower end
+            // towards the other one. The new point becomes the lower end. Where the function
+            // doesn't fall from there towards the other end, the old lower end replaces that
+            // one. Either end may be the nearer one: after an expansion that overshot,
+            // `alpha_hi < alpha_lo`. So the slope is read in the direction of `alpha_hi`.
+            let slope_towards_hi = g_j_dot_d * (alpha_hi - alpha_lo).signum();
+            if slope_towards_hi >= -core.gradient_band.directional(g_proj_k, d_k) {
                 alpha_hi = alpha_lo;
                 f_hi = f_lo;
                 g_hi_dot_d = g_lo_dot_d;
                 hi_deriv_known = lo_deriv_known;
-
-                alpha_lo = alpha_j;
-                f_lo = f_j;
-                g_lo_dot_d = g_j_dot_d;
-                lo_deriv_known = true;
-            } else {
-                // The new point has a negative derivative, so it becomes the new
-                // lower bound of the bracket. The new interval is [alpha_j, alpha_hi].
-                alpha_lo = alpha_j;
-                f_lo = f_j;
-                g_lo_dot_d = g_j_dot_d;
-                lo_deriv_known = true;
             }
+            alpha_lo = alpha_j;
+            f_lo = f_j;
+            g_lo_dot_d = g_j_dot_d;
+            lo_deriv_known = true;
         }
     }
     // Probing grid before declaring failure
@@ -15616,6 +15610,37 @@ mod tests {
             "expected a stationary minimizer, got gradient={gradient:?}"
         );
         assert!(matches!(kind, super::AcceptKind::StrongWolfe));
+    }
+
+    /// The slope at the start is small, the trial at 1 still descends steeply, and the one at 2 is
+    /// lower and past the minimum. The lower end of the bracket is then the farther one.
+    #[test]
+    fn a_bracket_keeps_its_minimum_when_its_farther_end_is_the_lower_one() {
+        for minimum in [1.55, 1.6, 1.75, 1.9] {
+            let well = |x: &Array1<f64>| {
+                let distance = x[0] - minimum;
+                let depth = (-2.0 * distance * distance).exp();
+                (-depth, array![4.0 * distance * depth])
+            };
+            let start = array![0.0];
+            let (value, gradient) = well(&start);
+            let mut core = super::BfgsCore::new(start.clone());
+            let (alpha, _, _, evaluations, _, kind) = super::line_search(
+                &mut core,
+                &mut bfgs_oracle(well),
+                &mut super::FirstOrderCache::new(1),
+                &start,
+                &array![1.0],
+                value,
+                &gradient,
+                1e-4,
+                0.9,
+            )
+            .expect("the bracket [1, 2] holds a minimum");
+            assert!(matches!(kind, super::AcceptKind::StrongWolfe), "{minimum}: {kind:?}");
+            assert!((alpha - minimum).abs() < 0.05, "{minimum}: the step is {alpha}");
+            assert!(evaluations <= 8, "{minimum}: {evaluations} evaluations");
+        }
     }
 
     /// An objective that declares nothing is not treated as exact, and it is
