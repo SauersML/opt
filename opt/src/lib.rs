@@ -5968,6 +5968,9 @@ struct FirstOrderCache {
     last_cost: Option<f64>,
     last_grad: Array1<f64>,
     have_last_grad: bool,
+    /// The last point the objective refused. Every step that the box clips to the same corner leads
+    /// there again.
+    last_refused: Option<Array1<f64>>,
 }
 
 impl FirstOrderCache {
@@ -5977,7 +5980,26 @@ impl FirstOrderCache {
             last_cost: None,
             last_grad: Array1::zeros(n),
             have_last_grad: false,
+            last_refused: None,
         }
+    }
+
+    /// Evaluates at `x`, unless the objective has just refused that point.
+    fn unless_refused_before<T>(
+        &mut self,
+        x: &Array1<f64>,
+        evaluate: impl FnOnce() -> Result<T, ObjectiveEvalError>,
+    ) -> Result<T, ObjectiveEvalError> {
+        if self.last_refused.as_ref() == Some(x) {
+            return Err(ObjectiveEvalError::recoverable(
+                "the objective refused this point before",
+            ));
+        }
+        let evaluation = evaluate();
+        if evaluation.as_ref().is_err_and(ObjectiveEvalError::is_recoverable) {
+            self.last_refused = Some(x.clone());
+        }
+        evaluation
     }
 
     fn eval_cost<ObjFn>(
@@ -5994,7 +6016,9 @@ impl FirstOrderCache {
         {
             return Ok(last_cost);
         }
-        let cost = obj_fn.eval_cost(x).and_then(recover_on_nonfinite_cost)?;
+        let cost = self.unless_refused_before(x, || {
+            obj_fn.eval_cost(x).and_then(recover_on_nonfinite_cost)
+        })?;
         *func_evals += 1;
         self.last_x = Some(x.clone());
         self.last_cost = Some(cost);
@@ -6018,7 +6042,9 @@ impl FirstOrderCache {
         {
             return Ok((last_cost, self.last_grad.clone()));
         }
-        let sample = sanitize_first_order_sample(obj_fn.eval_grad(x)?)?;
+        let sample = self.unless_refused_before(x, || {
+            obj_fn.eval_grad(x).and_then(sanitize_first_order_sample)
+        })?;
         *func_evals += 1;
         *grad_evals += 1;
         self.last_x = Some(x.clone());
@@ -8644,8 +8670,12 @@ impl BfgsCore {
                         };
                         // No trial along this direction decreases the function enough. The metric
                         // chose the direction, so the search starts afresh along `-g`. Where that
-                        // fails too, there is nothing left to try.
-                        if !fresh_metric {
+                        // fails too, there is nothing left to try. Nor is there where it would be
+                        // the same step again, as with a single free parameter.
+                        let mut fresh_d_k = -metric_scale * &g_proj_k;
+                        self.constrain_search_direction(&x_k, &active_mask, &mut fresh_d_k)?;
+                        let change = &fresh_d_k - &present_d_k;
+                        if !fresh_metric && change.dot(&change).sqrt() > 1e-9 * dnorm {
                             log::debug!("[BFGS] Line search failed at iter {k}; starting afresh.");
                             b_inv = scaled_identity(n, metric_scale);
                             fresh_metric = true;
@@ -13880,6 +13910,91 @@ mod tests {
             .expect("recoverable trial errors should shrink trust region and recover");
         assert!((sol.final_point[0] - 1.0).abs() < 1e-6);
         assert!(gradient_norm(&sol) < 1e-6);
+    }
+
+    /// A one-dimensional function that is refused from `wall` on, on the side away from the start.
+    /// `refused` lists the points it was asked for there.
+    struct Refusing<F> {
+        inner: F,
+        wall: f64,
+        above: bool,
+        refused: std::rc::Rc<std::cell::RefCell<Vec<f64>>>,
+    }
+
+    impl<F: Fn(f64) -> (f64, f64)> Refusing<F> {
+        fn sample(&self, x: &Array1<f64>) -> Result<FirstOrderSample, ObjectiveEvalError> {
+            let beyond = if self.above {
+                x[0] >= self.wall
+            } else {
+                x[0] <= self.wall
+            };
+            if beyond {
+                self.refused.borrow_mut().push(x[0]);
+                return Err(ObjectiveEvalError::recoverable("beyond the wall"));
+            }
+            let (value, slope) = (self.inner)(x[0]);
+            Ok(FirstOrderSample {
+                value,
+                gradient: array![slope],
+            })
+        }
+    }
+
+    impl<F: Fn(f64) -> (f64, f64)> ZerothOrderObjective for Refusing<F> {
+        fn eval_cost(&mut self, x: &Array1<f64>) -> Result<f64, ObjectiveEvalError> {
+            self.sample(x).map(|sample| sample.value)
+        }
+    }
+
+    impl<F: Fn(f64) -> (f64, f64)> FirstOrderObjective for Refusing<F> {
+        fn eval_grad(&mut self, x: &Array1<f64>) -> Result<FirstOrderSample, ObjectiveEvalError> {
+            self.sample(x)
+        }
+    }
+
+    /// The first step is far too long and the box clips it to its end, at half and a quarter of the
+    /// length as well. The end is refused once and not asked again.
+    #[test]
+    fn bfgs_asks_a_refused_end_of_the_box_once() {
+        let refused = std::rc::Rc::default();
+        let objective = Refusing {
+            inner: |x: f64| (0.05 * (x - 8.0).powi(2), 0.1 * (x - 8.0)),
+            wall: 10.0,
+            above: true,
+            refused: std::rc::Rc::clone(&refused),
+        };
+        let solution = Bfgs::new(array![1.0], objective)
+            .with_bounds(Bounds::new(array![0.0], array![10.0], 1e-8).unwrap())
+            .with_initial_metric(InitialMetric::Scalar(100.0))
+            .with_tolerance(tol(1e-8))
+            .run()
+            .expect("the minimum lies inside the box");
+        assert!((solution.final_point[0] - 8.0).abs() < 1e-6);
+        assert_eq!(*refused.borrow(), [10.0]);
+    }
+
+    /// After the first step every further point is refused. With one parameter a fresh start is the
+    /// same search again, so there is none.
+    #[test]
+    fn bfgs_with_one_parameter_does_not_repeat_a_failed_search() {
+        let refused = std::rc::Rc::default();
+        let objective = Refusing {
+            inner: |x: f64| (0.25 * x.powi(4), x.powi(3)),
+            wall: 1.2 - 1e-9,
+            above: false,
+            refused: std::rc::Rc::clone(&refused),
+        };
+        let outcome = Bfgs::new(array![2.0], objective)
+            .with_initial_metric(InitialMetric::Scalar(0.1))
+            .with_tolerance(tol(1e-8))
+            .run();
+        let last_solution = match outcome {
+            Err(BfgsError::LineSearchFailed { last_solution, .. }) => last_solution,
+            other => panic!("no point beyond the first step can be reached: {other:?}"),
+        };
+        assert!((last_solution.final_point[0] - 1.2).abs() < 1e-12);
+        let asked = refused.borrow().len();
+        assert!((1..=super::WOLFE_MAX_ATTEMPTS).contains(&asked), "{asked}");
     }
 
     /// `e^x - 3x` with a gradient whose band is far wider than its error: no point certifies, and
