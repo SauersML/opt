@@ -183,6 +183,8 @@ pub struct StallMonitor<C> {
     best_resolution: f64,
     best_point: Option<Array1<f64>>,
     best_grad_norm: f64,
+    /// The lowest value an incumbent has had since the seed, and its resolution.
+    lowest: (f64, f64),
     /// The incumbent's curvature verdict: `Some(false)` is a strict saddle.
     best_curvature_psd: Option<bool>,
     best_payload: Option<C>,
@@ -227,6 +229,7 @@ impl<C: Clone> StallMonitor<C> {
             best_resolution: 0.0,
             best_point: None,
             best_grad_norm: f64::INFINITY,
+            lowest: (f64::INFINITY, 0.0),
             best_curvature_psd: None,
             best_payload: None,
             staged_payload: None,
@@ -378,6 +381,9 @@ impl<C: Clone> StallMonitor<C> {
     fn adopt(&mut self, sample: &StallSample<'_>, payload: Option<C>) {
         self.best_value = sample.value;
         self.best_resolution = sample.resolution;
+        if sample.value < self.lowest.0 {
+            self.lowest = (sample.value, sample.resolution);
+        }
         self.best_point = Some(sample.point.clone());
         self.best_grad_norm = sample.grad_norm;
         self.best_curvature_psd = sample.curvature_psd;
@@ -502,6 +508,7 @@ impl<C: Clone> StallMonitor<C> {
         if !sample.value.is_finite() {
             return;
         }
+        self.lowest = (f64::INFINITY, 0.0);
         self.adopt(&sample, staged_payload);
         self.refused_streak = 0;
         self.window_trials.clear();
@@ -520,8 +527,10 @@ impl<C: Clone> StallMonitor<C> {
     /// progress pinned at a bound is not feasible descent. The first finite trusted
     /// sample is the first incumbent and reaches no verdict.
     ///
-    /// A sample becomes the incumbent when its value is lower, or when its projected
-    /// gradient is smaller and its value is not resolvably higher.
+    /// A sample becomes the incumbent when its value is the lowest so far, or when its
+    /// projected gradient is smaller and its value is not resolvably above the lowest.
+    /// Between two new lowest values the gradient strictly falls, so the incumbent never
+    /// returns to a point it left, and its value never drifts away from the lowest one.
     ///
     /// A stall at a strict-saddle incumbent grants an escape (flagged for
     /// [`Self::take_strict_saddle_refusal`]) unless it would replay the previous
@@ -547,9 +556,10 @@ impl<C: Clone> StallMonitor<C> {
         let stationary_at_value = grad_norm.is_finite() && grad_norm <= self.band(value);
         // Near an optimum rounding decides which of two values is the lower one, so a value
         // that is not resolvably higher does not keep a more stationary point out.
+        let (lowest_value, lowest_resolution) = self.lowest;
         let contracted = grad_norm < self.best_grad_norm
-            && !resolvably_below(value, resolution, self.best_value, self.best_resolution);
-        if value < self.best_value || contracted {
+            && !resolvably_below(value, resolution, lowest_value, lowest_resolution);
+        if value < lowest_value || contracted {
             self.adopt(&sample, staged_payload);
             self.publish_best_so_far();
         }
@@ -929,6 +939,24 @@ mod tests {
             StallVerdict::Converged
         );
         assert_eq!(stall.exit().expect("published").point, c);
+    }
+
+    /// The incumbent does not go back to the lower of the two values, nor climb by one
+    /// unresolved step after another.
+    #[test]
+    fn the_incumbent_neither_returns_nor_drifts_upwards() {
+        let (a, b, c) = (array![0.0], array![0.1], array![0.2]);
+        let mut stall = monitor();
+        stall.observe(sample(&a, 1.0, 4.0 * BAND), 0.0);
+        stall.observe(sample(&b, 1.0 + 1.5 * RESOLUTION, 3.0 * BAND), 0.0);
+        stall.observe(sample(&a, 1.0, 4.0 * BAND), 0.0);
+        assert_eq!(stall.best_point(), Some(&b));
+        // Within the resolutions of `b`'s value, not of the lowest.
+        stall.observe(sample(&c, 1.0 + 3.0 * RESOLUTION, 2.0 * BAND), 0.0);
+        assert_eq!(stall.best_point(), Some(&b));
+        // A new lowest value counts whatever its gradient.
+        stall.observe(sample(&c, 1.0 - 0.5 * RESOLUTION, 5.0 * BAND), 0.0);
+        assert_eq!(stall.best_point(), Some(&c));
     }
 
     #[test]
