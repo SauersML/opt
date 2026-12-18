@@ -4,7 +4,7 @@
 //! This crate provides:
 //! - `Problem` + `optimize`: the default API for solver selection that is hard to misuse.
 //! - `SecondOrderProblem` + `optimize`: automatic selection for Hessian-aware objectives.
-//! - `Bfgs`: dense quasi-Newton optimization with robust hybrid line search.
+//! - `Bfgs`: dense quasi-Newton optimization with a strong Wolfe line search.
 //! - `NewtonTrustRegion`: Hessian-based trust-region optimization.
 //! - `Arc`: Adaptive Regularization with Cubics (ARC).
 //! - `find_root_bracketed`: derivative-free scalar root refinement from an
@@ -14,29 +14,17 @@
 //! robustness for noisy/non-ideal objectives.
 //!
 //! # Features
-//! - `Bfgs` hybrid line search: Strong Wolfe with nonmonotone (GLL) Armijo, approximate-Wolfe, and
-//!   gradient-reduction acceptors, plus a best-seen salvage path and a small probing grid.
-//! - `Bfgs` trust-region (dogleg) fallback with CG-based solves on the inverse Hessian, diagonal
-//!   regularization, and scaled-identity resets under severe noise.
+//! - `Bfgs` line search: strong Wolfe conditions, relaxed by the rounding of the values. A search
+//!   without such a point returns its lowest trial, and trials that can't be evaluated bound it.
+//! - `Bfgs` metric: Powell-damped updates of the inverse Hessian, scaled by the first step. After a
+//!   search that finds nothing lower it starts afresh from a multiple of the identity.
 //! - `NewtonTrustRegion`: projected Steihaug-Toint trust-region iterations using objective Hessians.
 //! - `Arc`: cubic-regularized model steps with adaptive regularization updates (`rho`, `sigma`).
 //! - Profile-based heuristic policy selection for rough, piecewise-flat objectives.
-//! - Adaptive strategy switching (Wolfe <-> Backtracking) based on success streaks (no timed flips).
 //! - Optional box constraints with projected gradients and coordinate clamping.
-//! - Optional flat-bracket midpoint acceptance inside zoom.
-//! - Stochastic jiggling of step sizes on persistent flats.
-//! - Multi-direction (coordinate) rescue when progress is flat.
 //!
 //! ## Defaults (key settings)
-//! - Line search: Strong Wolfe primary; GLL nonmonotone Armijo; approximate‑Wolfe and gradient‑drop
-//!   acceptors; probing grid; keep‑best salvage.
-//! - Trust region: dogleg fallback enabled; Δ₀ = min(1, 10/||g₀||); adaptive by ρ; SPD enforcement
-//!   and scaled‑identity resets when needed.
 //! - Tolerances: `c1=1e-4`, `c2=0.9`; heuristics selected by `Profile`.
-//! - Zoom midpoint: flat‑bracket midpoint acceptance under profile control.
-//! - Stochastic jiggling: default ON with scale 1e‑3 (only after repeated flats in backtracking).
-//! - Coordinate rescue: default ON (only after two consecutive flat accepts).
-//! - Strategy switching: switch Wolfe<->Backtracking only on success/failure streaks (no timed flips).
 //! - Clear, configurable builder API, and robust termination with informative errors.
 //!
 //! # Example
@@ -2115,53 +2103,6 @@ fn directional_derivative(g: &Array1<f64>, s: &Array1<f64>, alpha: f64, d: &Arra
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn classify_line_search_accept(
-    core: &BfgsCore,
-    step_ok: bool,
-    f_k: f64,
-    fmax: f64,
-    f_trial: f64,
-    gk_ts: f64,
-    g_trial_dot_d: f64,
-    gk_dot_d_eff: f64,
-    g_trial_norm: f64,
-    gk_norm: f64,
-    drop_factor: f64,
-    eps_f_k: f64,
-    eps_g_k: f64,
-    c2: f64,
-) -> Option<AcceptKind> {
-    if !step_ok {
-        return None;
-    }
-    let armijo_ok = core.accept_armijo(f_k, gk_ts, f_trial);
-    let gll_ok = core.accept_gll_nonmonotone(fmax, gk_ts, f_trial);
-    let dir_ok = g_trial_dot_d <= -eps_g_k;
-    let strong_curv_ok = g_trial_dot_d.abs() <= c2 * gk_dot_d_eff.abs();
-    let approx_curv_ok =
-        g_trial_dot_d.abs() <= c2 * gk_dot_d_eff.abs() + core.curv_slack_scale * eps_g_k;
-    let f_flat_ok = f_trial <= f_k + eps_f_k;
-
-    if armijo_ok && strong_curv_ok {
-        Some(AcceptKind::StrongWolfe)
-    } else if armijo_ok && core.relaxed_acceptors_enabled() && f_flat_ok && approx_curv_ok && dir_ok
-    {
-        Some(AcceptKind::ApproxWolfe)
-    } else if gll_ok && approx_curv_ok {
-        Some(AcceptKind::Nonmonotone)
-    } else if core.relaxed_acceptors_enabled()
-        && f_flat_ok
-        && g_trial_norm <= drop_factor * gk_norm
-        && dir_ok
-    {
-        Some(AcceptKind::GradDrop)
-    } else {
-        None
-    }
-}
-
-#[inline]
 fn any_free_variables(active: &[bool]) -> bool {
     active.iter().any(|&is_active| !is_active)
 }
@@ -2191,79 +2132,6 @@ fn masked_hv_inplace(h: &Array2<f64>, v: &Array1<f64>, active: &[bool], out: &mu
     }
 }
 
-fn cg_solve_masked_adaptive(
-    a: &Array2<f64>,
-    b: &Array1<f64>,
-    active: &[bool],
-    max_iter: usize,
-    tol_rel: f64,
-    ridge: f64,
-) -> Option<Array1<f64>> {
-    if a.nrows() != a.ncols() || a.nrows() != b.len() || active.len() != b.len() {
-        return None;
-    }
-    if !any_free_variables(active) {
-        return Some(Array1::zeros(b.len()));
-    }
-    if prefer_dense_direct(b.len()) {
-        let (effective_a, effective_b) = build_masked_subproblem_system(a, b, Some(active));
-        return dense_solve_shifted(&effective_a, &effective_b, ridge);
-    }
-
-    let n = b.len();
-    let mut x = Array1::<f64>::zeros(n);
-    let mut r = b.clone();
-    mask_vector_inplace(&mut r, active);
-    let b_norm = r.dot(&r).sqrt();
-    if !b_norm.is_finite() {
-        return None;
-    }
-    if b_norm <= 1e-32 {
-        return Some(x);
-    }
-    let tol_abs = tol_rel.max(0.0) * b_norm.max(1e-16);
-    let mut p = r.clone();
-    let mut rs_old = r.dot(&r);
-    let mut ap = Array1::<f64>::zeros(n);
-
-    for _ in 0..max_iter {
-        masked_hv_inplace(a, &p, active, &mut ap);
-        if ridge > 0.0 {
-            for i in 0..n {
-                ap[i] += ridge * p[i];
-            }
-        }
-        let p_ap = p.dot(&ap);
-        if !p_ap.is_finite() || p_ap <= 0.0 {
-            return None;
-        }
-        let alpha = rs_old / p_ap;
-        if !alpha.is_finite() {
-            return None;
-        }
-        x.scaled_add(alpha, &p);
-        r.scaled_add(-alpha, &ap);
-        mask_vector_inplace(&mut x, active);
-        mask_vector_inplace(&mut r, active);
-        let rs_new = r.dot(&r);
-        if !rs_new.is_finite() {
-            return None;
-        }
-        if rs_new.sqrt() <= tol_abs {
-            return Some(x);
-        }
-        let beta = rs_new / rs_old;
-        if !beta.is_finite() || beta < 0.0 {
-            return None;
-        }
-        p *= beta;
-        p += &r;
-        mask_vector_inplace(&mut p, active);
-        rs_old = rs_new;
-    }
-    Some(x)
-}
-
 fn bfgs_eval_cost<ObjFn>(
     oracle: &mut FirstOrderCache,
     obj_fn: &mut ObjFn,
@@ -2289,66 +2157,21 @@ where
     oracle.eval_cost_grad(obj_fn, x, func_evals, grad_evals)
 }
 
-// Ring buffer for GLL nonmonotone Armijo (internal only)
-struct GllWindow {
-    buf: VecDeque<f64>,
-    cap: usize,
-}
-impl GllWindow {
-    fn new(cap: usize) -> Self {
-        Self {
-            buf: VecDeque::with_capacity(cap.max(1)),
-            cap: cap.max(1),
-        }
-    }
-    fn clear(&mut self) {
-        self.buf.clear();
-    }
-    fn push(&mut self, f: f64) {
-        if self.buf.len() == self.cap {
-            self.buf.pop_front();
-        }
-        self.buf.push_back(f);
-    }
-    fn fmax(&self) -> f64 {
-        self.buf.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
-    }
-    fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-    fn set_cap(&mut self, cap: usize) {
-        self.cap = cap.max(1);
-        while self.buf.len() > self.cap {
-            self.buf.pop_front();
-        }
-    }
-}
-
-// Best-seen tracker during line search/zoom (internal only)
-#[derive(Clone)]
-struct ProbeBest {
+/// The lowest trial of a line search that meets the sufficient decrease and lies below the start
+/// by more than the two values' rounding.
+struct LowestTrial {
+    alpha: f64,
     f: f64,
-    x: Array1<f64>,
     g: Array1<f64>,
 }
-impl ProbeBest {
-    fn new(x0: &Array1<f64>, f0: f64, g0: &Array1<f64>) -> Self {
-        Self {
-            x: x0.clone(),
-            f: f0,
-            g: g0.clone(),
-        }
-    }
-    fn consider(&mut self, x: &Array1<f64>, f: f64, g: &Array1<f64>) {
-        if !f.is_finite() || g.iter().any(|v| !v.is_finite()) {
-            return;
-        }
-        if !self.f.is_finite() || f < self.f {
-            self.f = f;
-            self.x = x.clone();
-            self.g = g.clone();
-        }
-    }
+
+/// One end of a line search's bracket. `slope` is NaN where only the value is known, and `f` is
+/// infinite where the objective refused the trial.
+#[derive(Clone, Copy)]
+struct BracketEnd {
+    alpha: f64,
+    f: f64,
+    slope: f64,
 }
 
 struct CgResult {
@@ -2499,30 +2322,6 @@ fn dense_solve_shifted(a: &Array2<f64>, b: &Array1<f64>, ridge: f64) -> Option<A
 #[inline]
 fn prefer_dense_direct(n: usize) -> bool {
     n <= 128
-}
-
-fn build_masked_subproblem_system(
-    h: &Array2<f64>,
-    rhs: &Array1<f64>,
-    active: Option<&[bool]>,
-) -> (Array2<f64>, Array1<f64>) {
-    let mut effective_h = h.clone();
-    let mut effective_rhs = rhs.clone();
-    if let Some(active) = active
-        && !active.is_empty()
-    {
-        for i in 0..active.len() {
-            if active[i] {
-                effective_rhs[i] = 0.0;
-                for j in 0..active.len() {
-                    effective_h[[i, j]] = 0.0;
-                    effective_h[[j, i]] = 0.0;
-                }
-                effective_h[[i, i]] = 1.0;
-            }
-        }
-    }
-    (effective_h, effective_rhs)
 }
 
 /// Exact spectrum of a symmetric Hessian restricted to coordinates that are
@@ -3588,13 +3387,6 @@ impl Bounds {
     }
 }
 
-// An enum to manage the adaptive strategy.
-#[derive(Debug, Clone, Copy)]
-enum LineSearchStrategy {
-    StrongWolfe,
-    Backtracking,
-}
-
 /// Policy controlling whether `NewtonTrustRegion` / `Arc` may demote to a
 /// first-order BFGS fallback when the second-order step fails to make
 /// progress (line-search failure, persistent trust-region rejection).
@@ -3609,18 +3401,6 @@ pub enum FallbackPolicy {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum FlatStepPolicy {
-    Strict,
-    MidpointWithJiggle { scale: f64 },
-}
-
-#[derive(Debug, Clone, Copy)]
-enum RescuePolicy {
-    Off,
-    CoordinateHybrid { pool_mult: f64, heads: usize },
-}
-
-#[derive(Debug, Clone, Copy)]
 enum StallPolicy {
     Off,
     On { window: usize },
@@ -3629,21 +3409,9 @@ enum StallPolicy {
 #[derive(Debug, Clone, Copy)]
 enum AcceptKind {
     StrongWolfe,
-    /// Monotone sufficient-decrease step accepted by the recovery line search.
-    ///
-    /// The primary Strong-Wolfe search still owns curvature-qualified steps.
-    /// Its recovery is deliberately classical Armijo backtracking: once a
-    /// finite trial strictly satisfies sufficient decrease, contracting it
-    /// toward the worse incumbent cannot create useful curvature information.
-    /// The Powell-damped inverse update below preserves a positive-definite
-    /// metric when this weaker, but mathematically valid, globalization
-    /// condition is used.
+    /// The lowest trial of a search that found no point with a small enough slope. It meets the
+    /// sufficient decrease; the damping of the inverse update keeps the metric positive definite.
     Armijo,
-    ApproxWolfe,
-    Nonmonotone,
-    GradDrop,
-    TrustRegion,
-    Rescue,
 }
 
 #[derive(Debug)]
@@ -3665,13 +3433,7 @@ enum LineSearchError {
 }
 
 impl LineSearchError {
-    /// Evaluation counts consumed before the error fired. Callers that
-    /// salvage progress (e.g. Wolfe → Backtracking fallback, or the
-    /// critical steepest-descent reset path) MUST accumulate these into
-    /// the outer iteration totals; otherwise the run's reported `func_evals`
-    /// / `grad_evals` undercount the failure modes that actually drive
-    /// wall-clock cost — which is exactly the regime users diagnose with
-    /// those counters.
+    /// Evaluations made before the search failed. The run adds them to its totals.
     fn eval_counts(&self) -> (usize, usize) {
         match self {
             LineSearchError::MaxAttempts {
@@ -3731,7 +3493,9 @@ pub enum LineSearchFailureReason {
 
 type LsResult = Result<(f64, f64, Array1<f64>, usize, usize, AcceptKind), LineSearchError>;
 const WOLFE_MAX_ATTEMPTS: usize = 20;
-const BACKTRACKING_MAX_ATTEMPTS: usize = 50;
+/// Trials after which `zoom` is content with a point below the start that isn't a Wolfe point.
+const ZOOM_REFINEMENTS: usize = 15;
+const ZOOM_MAX_ATTEMPTS: usize = 50;
 
 /// Multiplier on `(1 + |f_k|) * f64::EPSILON` below which the predicted
 /// decrease from a trust-region / cubic model is considered noise.
@@ -4376,11 +4140,10 @@ pub enum StationarityKind {
 /// [`Bfgs`] (enabled via `Bfgs::with_cost_stall`).
 ///
 /// `Bfgs`'s primary exits all AND gradient-smallness with cost/step
-/// smallness (`stagnation_converged`, the `StallPolicy` block, and the
-/// small-step/flat-`f` test). On a flat, weakly identified valley, the
-/// objective can stop changing while the projected gradient norm remains
-/// above tolerance, so none of those exits fires and BFGS exhausts
-/// `max_iterations`.
+/// smallness (the `StallPolicy` block and the small-step/flat-`f` test).
+/// On a flat, weakly identified valley, the objective can stop changing
+/// while the projected gradient norm remains above tolerance, so none of
+/// those exits fires and BFGS exhausts `max_iterations`.
 ///
 /// This config adds a stop gated on the cost alone, judged by [`StallMonitor`]'s
 /// stall rule: an accepted step whose decrease is not resolvable against the
@@ -5283,7 +5046,8 @@ impl TerminalOutcome for NewtonTrustRegionError {
     fn into_terminal_solution(self, x0: &Array1<f64>) -> Solution {
         match self {
             NewtonTrustRegionError::MaxIterationsReached { last_solution }
-            | NewtonTrustRegionError::TrustRegionRejectFloor { last_solution } => *last_solution,
+            | NewtonTrustRegionError::TrustRegionRejectFloor { last_solution }
+            | NewtonTrustRegionError::NoiseFloor { last_solution } => *last_solution,
             NewtonTrustRegionError::ObjectiveFailed { .. } => {
                 placeholder_solution(x0, TerminationReason::ObjectiveFailed)
             }
@@ -5783,8 +5547,7 @@ pub struct StepInfo {
     /// `None` for solvers without one.
     pub regularization: Option<f64>,
     /// The accepted line-search step length `α` along the search direction, for
-    /// BFGS. `None` for solvers without a line search, or for a rescue step that
-    /// was not taken along the direction.
+    /// BFGS. `None` for solvers without a line search.
     pub line_search_step: Option<f64>,
 }
 
@@ -6106,45 +5869,6 @@ where
 
 const CACHE_POINT_EPS: f64 = 1e-14;
 
-/// Default capacity of the opt-in line-search value-probe memo (see
-/// `Bfgs::with_value_probe_memo`): large enough to hold every distinct
-/// trial an iterate's line search probes across Wolfe-strategy switches,
-/// small enough that the linear bitwise
-/// scan stays cheap relative to one full objective evaluation.
-const VALUE_PROBE_MEMO_DEFAULT_CAPACITY: usize = 256;
-
-/// One remembered line-search value probe: the exact point and the
-/// outcome `eval_cost` produced there. Errors are memoized too so a
-/// repeated infeasible probe is not re-run (its message is preserved).
-#[derive(Clone)]
-enum ProbeOutcome {
-    Cost(f64),
-    Recoverable(String),
-    Fatal(String),
-}
-
-impl ProbeOutcome {
-    fn from_result(result: &Result<f64, ObjectiveEvalError>) -> Self {
-        match result {
-            Ok(cost) => ProbeOutcome::Cost(*cost),
-            Err(err) if err.is_recoverable() => {
-                ProbeOutcome::Recoverable(err.message().to_string())
-            }
-            Err(err) => ProbeOutcome::Fatal(err.message().to_string()),
-        }
-    }
-
-    fn to_result(&self) -> Result<f64, ObjectiveEvalError> {
-        match self {
-            ProbeOutcome::Cost(cost) => Ok(*cost),
-            ProbeOutcome::Recoverable(message) => {
-                Err(ObjectiveEvalError::recoverable(message.clone()))
-            }
-            ProbeOutcome::Fatal(message) => Err(ObjectiveEvalError::fatal(message.clone())),
-        }
-    }
-}
-
 #[inline]
 fn same_point_bits(lhs: &Array1<f64>, rhs: &Array1<f64>) -> bool {
     lhs.len() == rhs.len()
@@ -6245,11 +5969,6 @@ struct FirstOrderCache {
     last_cost: Option<f64>,
     last_grad: Array1<f64>,
     have_last_grad: bool,
-    /// Opt-in exact-point value-probe memo (see
-    /// `Bfgs::with_value_probe_memo`). `0` capacity ⇒ disabled and the
-    /// `Vec` stays empty so the fast path pays nothing.
-    probe_memo_capacity: usize,
-    probe_memo: Vec<(Array1<f64>, ProbeOutcome)>,
 }
 
 impl FirstOrderCache {
@@ -6259,43 +5978,7 @@ impl FirstOrderCache {
             last_cost: None,
             last_grad: Array1::zeros(n),
             have_last_grad: false,
-            probe_memo_capacity: 0,
-            probe_memo: Vec::new(),
         }
-    }
-
-    /// Turn on the exact-point value-probe memo with the given capacity.
-    /// A capacity of `0` leaves it disabled.
-    fn enable_probe_memo(&mut self, capacity: usize) {
-        self.probe_memo_capacity = capacity;
-    }
-
-    /// Drop all remembered probes. Called by BFGS on every accepted step:
-    /// the iterate moves, so previously-probed trial points cannot recur
-    /// and holding them only wastes memory and scan time.
-    fn clear_probe_memo(&mut self) {
-        self.probe_memo.clear();
-    }
-
-    /// Insert (or overwrite) a probe outcome, evicting oldest-first at
-    /// capacity. No-op when the memo is disabled.
-    fn remember_probe(&mut self, x: &Array1<f64>, result: &Result<f64, ObjectiveEvalError>) {
-        if self.probe_memo_capacity == 0 {
-            return;
-        }
-        let outcome = ProbeOutcome::from_result(result);
-        if let Some(entry) = self
-            .probe_memo
-            .iter_mut()
-            .find(|(px, _)| same_point_bits(px, x))
-        {
-            entry.1 = outcome;
-            return;
-        }
-        if self.probe_memo.len() >= self.probe_memo_capacity {
-            self.probe_memo.remove(0);
-        }
-        self.probe_memo.push((x.clone(), outcome));
     }
 
     fn eval_cost<ObjFn>(
@@ -6312,24 +5995,7 @@ impl FirstOrderCache {
         {
             return Ok(last_cost);
         }
-        // Exact-point value-probe memo: BFGS re-queries identical rejected
-        // trial points across Wolfe-strategy switches, and each miss here
-        // is a full objective evaluation. Serving a bitwise-identical
-        // repeat from the memo preserves the objective the line search
-        // observes (deterministic objective, exact-bits key) while
-        // skipping the duplicate work. Disabled memo ⇒ empty vec ⇒ the
-        // scan is skipped entirely.
-        if self.probe_memo_capacity > 0
-            && let Some((_, outcome)) = self
-                .probe_memo
-                .iter()
-                .find(|(px, _)| same_point_bits(px, x))
-        {
-            return outcome.to_result();
-        }
-        let result = obj_fn.eval_cost(x).and_then(recover_on_nonfinite_cost);
-        self.remember_probe(x, &result);
-        let cost = result?;
+        let cost = obj_fn.eval_cost(x).and_then(recover_on_nonfinite_cost)?;
         *func_evals += 1;
         self.last_x = Some(x.clone());
         self.last_cost = Some(cost);
@@ -6566,6 +6232,11 @@ pub enum NewtonTrustRegionError {
          The objective may have severe noise or the model may be poorly scaled."
     )]
     TrustRegionRejectFloor { last_solution: Box<Solution> },
+    #[error(
+        "No further step can be judged: the decrease the model still promises lies within the \
+         rounding of the objective, and the point doesn't certify as stationary."
+    )]
+    NoiseFloor { last_solution: Box<Solution> },
     #[error(
         "Maximum number of iterations reached without converging. The best solution found is returned."
     )]
@@ -7163,6 +6834,8 @@ impl NewtonTrustRegionCore {
             ) {
                 Ok(sample) => sample,
                 Err(err) if err.is_recoverable() => {
+                    // Half of the refused step, which may be much shorter than the radius.
+                    trust_radius = trust_radius.min(s_norm);
                     shrink_or_report_floor!(k);
                 }
                 Err(err) => {
@@ -7211,6 +6884,37 @@ impl NewtonTrustRegionCore {
                 rejection_step_cap_fraction: None,
             };
             let hit_boundary = s_norm > 0.99 * trust_radius;
+            // The whole decrease the model still promises lies within the rounding of the values, and
+            // the point it leads to doesn't certify either. No further step can be judged, and the
+            // run could go to and fro between neighbouring points for ever.
+            if !hit_boundary
+                && pred_dec <= objective_band
+                && b_trial.as_ref().is_some_and(|bands| {
+                    let g_proj_trial = self.projected_gradient(&x_trial, &g_trial);
+                    let active = self.active_mask(&x_trial, &g_trial);
+                    !newton_decrement_verdict(&h_trial, &g_proj_trial, Some(&active), bands)
+                        .is_certified()
+                })
+            {
+                return Err(NewtonTrustRegionError::NoiseFloor {
+                    last_solution: Box::new(Solution::gradient_based(
+                        x_k,
+                        f_k,
+                        g_k,
+                        g_norm,
+                        Some(h_k),
+                        k,
+                        func_evals,
+                        grad_evals,
+                        hess_evals,
+                        TerminationReason::ModelNoiseFloor {
+                            predicted_decrease: pred_dec,
+                            noise_floor: objective_band,
+                            grad_norm: g_norm,
+                        },
+                    )),
+                });
+            }
             let step = policy.update(trust_radius, s_norm, hit_boundary, act_dec, pred_dec);
             trust_radius = step.new_radius;
             let accepted = step.accepted;
@@ -8434,44 +8138,13 @@ struct BfgsCore {
     /// The last trial [`Self::accept_armijo`] rejected, reported on a line-search
     /// failure (opt#17). A `Cell` because the test is a read-only predicate.
     last_armijo_miss: std::cell::Cell<Option<ArmijoMiss>>,
+    /// Whether the objective refused a trial of the latest line search.
+    trial_refused: bool,
     gradient_band: ValueBand,
     bounds: Option<BoxSpec>,
-    flat_step_policy: FlatStepPolicy,
-    /// Seed for `rng_state`, retained so `reset_run_state` can restart
-    /// the jiggle stream and make repeated runs on one solver bitwise
-    /// reproducible.
-    rng_seed: u64,
-    rng_state: u64,
-    flat_accept_streak: usize,
-    rescue_policy: RescuePolicy,
     stall_policy: StallPolicy,
     stall_noimprove_streak: usize,
-    // Curvature slack scaling under noise
-    curv_slack_scale: f64,
-    // Gradient drop factor (adapts after flats)
-    grad_drop_factor: f64,
-    // No-improvement termination guard
-    tol_f_rel: f64,
-    max_no_improve: usize,
-    no_improve_streak: usize,
-    // --- Private adaptive state (no API change) ---
-    gll: GllWindow,
-    c1_adapt: f64,
-    c2_adapt: f64,
-    wolfe_fail_streak: usize,
-    primary_strategy: LineSearchStrategy,
-    trust_radius: f64,
-    global_best: Option<ProbeBest>,
-    // Diagnostics counters
-    nonfinite_seen: bool,
-    wolfe_clean_successes: usize,
-    bt_clean_successes: usize,
-    ls_failures_in_row: usize,
-    chol_fail_iters: usize,
-    spd_fail_seen: bool,
     initial_b_inv: Option<Array2<f64>>,
-    initial_grad_norm: f64,
-    local_mode: bool,
     /// Optional precomputed (cost, grad) for the seed point. When set,
     /// `run()` populates the first-order cache from this sample before
     /// the main loop so the solver's first call does not redo the
@@ -8507,12 +8180,6 @@ struct BfgsCore {
     /// accepted iterate into the guard and halts at the best-so-far
     /// iterate when the objective flatlines over the configured window.
     cost_stall: Option<CostStallState>,
-    /// Exact-point line-search value-probe memo capacity (see
-    /// `Bfgs::with_value_probe_memo`). `None` (default) disables the memo
-    /// so cheap objectives pay no bookkeeping. `Some(cap)` gives the
-    /// solver's `FirstOrderCache` a bounded, bitwise-keyed cache of
-    /// `eval_cost` probe results, cleared on every accepted step.
-    value_probe_memo_capacity: Option<usize>,
 }
 
 /// A configurable BFGS solver.
@@ -8522,21 +8189,11 @@ pub struct Bfgs<ObjFn> {
 }
 
 impl BfgsCore {
-    const FALLBACK_THRESHOLD: usize = 3;
-
     fn projected_gradient(&self, x: &Array1<f64>, g: &Array1<f64>) -> Array1<f64> {
         if let Some(bounds) = &self.bounds {
             bounds.projected_gradient(x, g)
         } else {
             g.clone()
-        }
-    }
-
-    fn active_mask(&self, x: &Array1<f64>, g: &Array1<f64>) -> Vec<bool> {
-        if let Some(bounds) = &self.bounds {
-            bounds.active_mask(x, g)
-        } else {
-            vec![false; x.len()]
         }
     }
 
@@ -8570,12 +8227,6 @@ impl BfgsCore {
     #[inline]
     fn projected_step_small(&self, x_prev: &Array1<f64>, s: &Array1<f64>) -> bool {
         s.dot(s).sqrt() <= self.step_tolerance(x_prev)
-    }
-
-    #[inline]
-    fn stagnation_converged(&self, g_proj_next: &Array1<f64>, effective_tol: f64) -> bool {
-        let gnorm = g_proj_next.dot(g_proj_next).sqrt();
-        gnorm < effective_tol
     }
 
     fn constrain_search_direction(
@@ -8635,15 +8286,8 @@ impl BfgsCore {
     ///
     /// `run` takes `&mut self`, so a `Bfgs` can legitimately be run more
     /// than once — a multistart driver reusing one configured solver
-    /// across seeds is the obvious case. Before this existed the reset
-    /// was an ad-hoc list of eight assignments at the top of `run`, and
-    /// it was missing `stall_noimprove_streak` and `no_improve_streak`
-    /// among others. A leftover streak from a previous run makes the
-    /// *next* run's very first iteration eligible for a stall exit: at
-    /// `k = 0` the flat-objective half of that test is trivially
-    /// satisfied (`f_last_accepted == f_k`), so a carried-over streak
-    /// can return a "converged" solution after a single iteration at a
-    /// point the optimizer never worked on.
+    /// across seeds is the obvious case. A streak left over from one run
+    /// would decide when the next one stops.
     ///
     /// The `let Self { .. }` destructure below is the enforcement
     /// mechanism: it is exhaustive, so adding a field to [`BfgsCore`]
@@ -8657,286 +8301,34 @@ impl BfgsCore {
             x0: _,
             tolerance: _,
             max_iterations: _,
-            c1,
-            c2,
+            c1: _,
+            c2: _,
             // Re-resolved from the objective at the top of every `run`.
             value_band: _,
             gradient_band: _,
             bounds: _,
-            flat_step_policy: _,
-            rescue_policy: _,
             stall_policy: _,
-            tol_f_rel: _,
-            max_no_improve: _,
             initial_b_inv: _,
             initial_sample: _,
             gradient_tolerance: _,
             initial_metric: _,
             observer: _,
             axis_step_caps: _,
-            value_probe_memo_capacity: _,
-            rng_seed,
             // --- per-run state: reset ---
-            rng_state,
-            flat_accept_streak,
             stall_noimprove_streak,
-            curv_slack_scale,
-            grad_drop_factor,
-            no_improve_streak,
-            gll,
-            c1_adapt,
-            c2_adapt,
-            wolfe_fail_streak,
-            primary_strategy,
-            trust_radius,
-            global_best,
-            nonfinite_seen,
-            wolfe_clean_successes,
-            bt_clean_successes,
-            ls_failures_in_row,
-            chol_fail_iters,
-            spd_fail_seen,
-            initial_grad_norm,
-            local_mode,
             cost_stall,
             last_armijo_miss,
+            trial_refused,
         } = self;
 
-        // Re-seeding the jiggle stream is what makes two identical runs
-        // on one solver produce identical answers. A carried-over stream
-        // position is a hidden input.
-        *rng_state = *rng_seed;
-        *flat_accept_streak = 0;
         *stall_noimprove_streak = 0;
-        *curv_slack_scale = 1.0;
-        *grad_drop_factor = 0.9;
-        *no_improve_streak = 0;
-        gll.clear();
-        gll.set_cap(8);
-        *c1_adapt = *c1;
-        *c2_adapt = *c2;
-        *wolfe_fail_streak = 0;
-        *primary_strategy = LineSearchStrategy::StrongWolfe;
-        *trust_radius = 1.0;
-        *global_best = None;
-        *nonfinite_seen = false;
-        *wolfe_clean_successes = 0;
-        *bt_clean_successes = 0;
-        *ls_failures_in_row = 0;
-        *chol_fail_iters = 0;
-        *spd_fail_seen = false;
-        *initial_grad_norm = 0.0;
-        *local_mode = false;
         // A rejection from a previous run says nothing about this one.
         last_armijo_miss.set(None);
+        *trial_refused = false;
         // Keep the configured guard, discard its accumulated window.
         if let Some(state) = cost_stall.as_mut() {
             *state = CostStallState::new(state.config);
         }
-    }
-
-    /// Keeps `found` if it is lower than what the run has kept. A failed search and the
-    /// refinement inside it each know only the points of their own.
-    fn keep_lowest(&mut self, found: ProbeBest) {
-        if found.f.is_finite() && self.global_best.as_ref().is_none_or(|kept| found.f < kept.f) {
-            self.global_best = Some(found);
-        }
-    }
-
-    #[inline]
-    fn update_no_improve_streak(&mut self, rel_impr: f64) -> bool {
-        if rel_impr <= self.tol_f_rel {
-            self.no_improve_streak += 1;
-        } else {
-            self.no_improve_streak = 0;
-        }
-        self.no_improve_streak >= self.max_no_improve
-    }
-
-    // Attempt one trust-region dogleg step. Updates trust radius and, on success,
-    // returns new (x, f, g) and updates `b_inv` cautiously. On failure, may shrink Δ.
-    #[allow(clippy::too_many_arguments)]
-    fn try_trust_region_step<ObjFn>(
-        &mut self,
-        obj_fn: &mut ObjFn,
-        oracle: &mut FirstOrderCache,
-        b_inv: &mut Array2<f64>,
-        x_k: &Array1<f64>,
-        f_k: f64,
-        g_k: &Array1<f64>,
-        func_evals: &mut usize,
-        grad_evals: &mut usize,
-    ) -> Option<(Array1<f64>, f64, Array1<f64>)>
-    where
-        ObjFn: FirstOrderObjective,
-    {
-        let n = b_inv.nrows();
-        let mut b_inv_backup = Array2::<f64>::zeros((n, n));
-        let delta = self.trust_radius;
-        let g_proj_k = self.projected_gradient(x_k, g_k);
-        let active = self.active_mask(x_k, g_k);
-        let active_before = active.clone();
-        let active_opt = if active.iter().copied().any(|v| v) {
-            if !any_free_variables(&active) {
-                self.trust_radius = (delta * 0.5).max(1e-12);
-                return None;
-            }
-            Some(active.as_slice())
-        } else {
-            None
-        };
-        let (p_tr, pred_dec_tr) = self.trust_region_dogleg(b_inv, &g_proj_k, delta, active_opt)?;
-        let raw_try = x_k + &p_tr;
-        let x_try = self.project_point(&raw_try);
-        let s_tr = &x_try - x_k;
-        let g_old = g_k.clone();
-        let (f_try, g_try) =
-            bfgs_eval_cost_grad(oracle, obj_fn, &x_try, func_evals, grad_evals).ok()?;
-        let act_dec = f_k - f_try;
-        let p_diff = &s_tr - &p_tr;
-        let p_diff_norm = p_diff.dot(&p_diff).sqrt();
-        let p_norm = p_tr.dot(&p_tr).sqrt();
-        let proj_changed = p_diff_norm > 1e-6 * (1.0 + p_norm);
-        if proj_changed {
-            // If projection materially changes the step, require descent at x_k.
-            let descent_ok =
-                g_proj_k.dot(&s_tr) <= -self.gradient_band.directional(&g_proj_k, &s_tr);
-            if !descent_ok {
-                self.trust_radius = (delta * 0.5).max(1e-12);
-                return None;
-            }
-        }
-        let pred_dec = if proj_changed {
-            self.trust_region_predicted_decrease(b_inv, &g_proj_k, &s_tr, active_opt)?
-        } else {
-            pred_dec_tr
-        };
-        if !pred_dec.is_finite() || pred_dec <= 0.0 {
-            self.trust_radius = (delta * 0.5).max(1e-12);
-            return None;
-        }
-        let f_scale = f64::EPSILON * (1.0 + f_k.abs());
-        if pred_dec <= ARC_NUMERICAL_CONV_FACTOR * f_scale {
-            self.trust_radius = (delta * 0.5).max(1e-12);
-            return None;
-        }
-        let rho = act_dec / pred_dec;
-        if rho > 0.75 && s_tr.dot(&s_tr).sqrt() > 0.99 * delta {
-            self.trust_radius = (delta * 2.0).min(1e6);
-        } else if rho < 0.25 {
-            self.trust_radius = (delta * 0.5).max(1e-12);
-        }
-        if rho <= 0.1 || !f_try.is_finite() || g_try.iter().any(|v| !v.is_finite()) {
-            return None;
-        }
-        // Accept TR step
-        // Update GLL window and global best
-        self.gll.push(f_try);
-        let maybe_f = self.global_best.as_ref().map(|b| b.f);
-        if let Some(bf) = maybe_f {
-            if f_try < bf - self.value_gap_band(bf, f_try) {
-                self.global_best = Some(ProbeBest {
-                    f: f_try,
-                    x: x_try.clone(),
-                    g: g_try.clone(),
-                });
-            }
-        } else {
-            self.global_best = Some(ProbeBest::new(&x_try, f_try, &g_try));
-        }
-
-        // Inverse update: skip on poor model; otherwise cautious Powell-damped.
-        let poor_model = rho <= 0.25;
-        let mut s_update = s_tr.clone();
-        let mut y_update = &g_try - &g_old;
-        if let Some(bounds) = &self.bounds {
-            let active_after = bounds.active_mask(&x_try, &g_try);
-            for i in 0..n {
-                let tiny_step = s_update[i].abs() <= 1e-14 * (1.0 + x_k[i].abs());
-                if (active_before[i] && active_after[i]) || tiny_step {
-                    s_update[i] = 0.0;
-                    y_update[i] = 0.0;
-                }
-            }
-        }
-        let s_norm_tr = s_update.dot(&s_update).sqrt();
-        let mut update_status = "applied";
-        if !poor_model && s_norm_tr > 1e-14 {
-            let mean_diag = (0..n).map(|i| b_inv[[i, i]].abs()).sum::<f64>() / (n as f64);
-            let ridge = (1e-10 * mean_diag).max(1e-16);
-            // Compute B s via CG on H (since H = B^{-1}) for Powell damping.
-            if let Some(h_s) = cg_solve_adaptive(b_inv, &s_update, 25, 1e-10, ridge) {
-                let s_h_s = s_update.dot(&h_s);
-                let sy_tr = s_update.dot(&y_update);
-                let denom_raw = s_h_s - sy_tr;
-                let denom = if denom_raw <= 0.0 { 1e-16 } else { denom_raw };
-                let theta_raw = if sy_tr < 0.2 * s_h_s {
-                    (0.8 * s_h_s) / denom
-                } else {
-                    1.0
-                };
-                let theta = theta_raw.clamp(0.0, 1.0);
-                let mut y_tilde = &y_update * theta + &h_s * (1.0 - theta);
-                let mut sty = s_update.dot(&y_tilde);
-                let mut y_norm = y_tilde.dot(&y_tilde).sqrt();
-                let kappa = 1e-4;
-                let min_curv = kappa * s_norm_tr * y_norm;
-                if sty < min_curv {
-                    let beta = (min_curv - sty) / (s_norm_tr * s_norm_tr);
-                    y_tilde = &y_tilde + &s_update * beta;
-                    sty = s_update.dot(&y_tilde);
-                    y_norm = y_tilde.dot(&y_tilde).sqrt();
-                }
-                let rel = if s_norm_tr > 0.0 && y_norm > 0.0 {
-                    sty / (s_norm_tr * y_norm)
-                } else {
-                    0.0
-                };
-                if !sty.is_finite() || rel < 1e-8 {
-                    update_status = "skipped";
-                    for i in 0..n {
-                        b_inv[[i, i]] *= 1.0 + 1e-3;
-                    }
-                } else if !apply_inverse_bfgs_update_in_place(
-                    b_inv,
-                    &s_update,
-                    &y_tilde,
-                    &mut b_inv_backup,
-                ) {
-                    b_inv.assign(&b_inv_backup);
-                    for i in 0..n {
-                        b_inv[[i, i]] += 1e-6;
-                    }
-                    update_status = "reverted";
-                }
-                if !has_finite_positive_diagonal(b_inv) {
-                    for i in 0..n {
-                        b_inv[[i, i]] += 1e-12;
-                    }
-                }
-            } else {
-                self.spd_fail_seen = true;
-                self.chol_fail_iters += 1;
-                update_status = "skipped";
-            }
-            if self.spd_fail_seen && self.chol_fail_iters >= 2 {
-                let sy = s_update.dot(&y_update);
-                let yy = y_update.dot(&y_update);
-                let mut lambda = if yy > 0.0 { (sy / yy).abs() } else { 1.0 };
-                lambda = lambda.clamp(1e-6, 1e6);
-                *b_inv = scaled_identity(n, lambda);
-                self.chol_fail_iters = 0;
-                update_status = "reverted";
-            }
-        } else {
-            update_status = "skipped";
-        }
-        log::info!(
-            "[BFGS] step accepted via {:?}; inverse update {}",
-            AcceptKind::TrustRegion,
-            update_status
-        );
-        Some((x_try, f_try, g_try))
     }
 
     /// Creates a new BFGS core configuration.
@@ -8949,82 +8341,26 @@ impl BfgsCore {
             c2: 0.9,  // Standard value for curvature condition
             value_band: ValueBand::representation(),
             last_armijo_miss: std::cell::Cell::new(None),
+            trial_refused: false,
             gradient_band: ValueBand::representation(),
             bounds: None,
-            flat_step_policy: FlatStepPolicy::MidpointWithJiggle { scale: 1e-3 },
-            rng_seed: 0xB5F0_D00D_1234_5678u64,
-            rng_state: 0xB5F0_D00D_1234_5678u64,
-            flat_accept_streak: 0,
-            rescue_policy: RescuePolicy::CoordinateHybrid {
-                pool_mult: 4.0,
-                heads: 2,
-            },
             stall_policy: StallPolicy::On { window: 3 },
             stall_noimprove_streak: 0,
-            curv_slack_scale: 1.0,
-            grad_drop_factor: 0.9,
-            tol_f_rel: 1e-8,
-            max_no_improve: 5,
-            no_improve_streak: 0,
-            gll: GllWindow::new(8),
-            c1_adapt: 1e-4,
-            c2_adapt: 0.9,
-            wolfe_fail_streak: 0,
-            primary_strategy: LineSearchStrategy::StrongWolfe,
-            trust_radius: 1.0,
-            global_best: None,
-            nonfinite_seen: false,
-            wolfe_clean_successes: 0,
-            bt_clean_successes: 0,
-            ls_failures_in_row: 0,
-            chol_fail_iters: 0,
-            spd_fail_seen: false,
             initial_b_inv: None,
-            initial_grad_norm: 0.0,
-            local_mode: false,
             initial_sample: None,
             gradient_tolerance: None,
             initial_metric: None,
             observer: None,
             axis_step_caps: None,
             cost_stall: None,
-            value_probe_memo_capacity: None,
         }
     }
 
     fn apply_profile(&mut self, profile: Profile) {
-        match profile {
-            Profile::Robust => {
-                self.flat_step_policy = FlatStepPolicy::MidpointWithJiggle { scale: 1e-3 };
-                self.rescue_policy = RescuePolicy::CoordinateHybrid {
-                    pool_mult: 4.0,
-                    heads: 2,
-                };
-                self.stall_policy = StallPolicy::On { window: 3 };
-                self.curv_slack_scale = 1.0;
-                self.tol_f_rel = 1e-8;
-                self.max_no_improve = 5;
-            }
-            Profile::Deterministic => {
-                self.flat_step_policy = FlatStepPolicy::Strict;
-                self.rescue_policy = RescuePolicy::Off;
-                self.stall_policy = StallPolicy::On { window: 3 };
-                self.curv_slack_scale = 1.0;
-                self.tol_f_rel = 1e-8;
-                self.max_no_improve = 5;
-            }
-            Profile::Aggressive => {
-                self.flat_step_policy = FlatStepPolicy::MidpointWithJiggle { scale: 1e-3 };
-                self.rescue_policy = RescuePolicy::CoordinateHybrid {
-                    pool_mult: 6.0,
-                    heads: 4,
-                };
-                self.stall_policy = StallPolicy::Off;
-                self.curv_slack_scale = 2.0;
-                self.tol_f_rel = 1e-10;
-                self.max_no_improve = 10;
-            }
-        }
+        self.stall_policy = match profile {
+            Profile::Robust | Profile::Deterministic => StallPolicy::On { window: 3 },
+            Profile::Aggressive => StallPolicy::Off,
+        };
     }
 
     /// The slack a comparison of two evaluated criterion values must allow:
@@ -9046,7 +8382,7 @@ impl BfgsCore {
     /// of zero give the exact Armijo test.
     #[inline]
     fn accept_armijo(&self, f_k: f64, gk_ts: f64, f_i: f64) -> bool {
-        let c1 = self.c1_adapt;
+        let c1 = self.c1;
         let band = self.value_gap_band(f_k, f_i);
         let accepted = f_i <= f_k + c1 * gk_ts + band;
         if !accepted {
@@ -9060,198 +8396,12 @@ impl BfgsCore {
         accepted
     }
 
-    #[inline]
-    fn accept_gll_nonmonotone(&self, fmax: f64, gk_ts: f64, f_i: f64) -> bool {
-        !self.local_mode && {
-            let c1 = self.c1_adapt;
-            f_i <= fmax + c1 * gk_ts + self.value_gap_band(fmax, f_i)
-        }
-    }
-
-    #[inline]
-    fn relaxed_acceptors_enabled(&self) -> bool {
-        !self.local_mode
-    }
-
-    #[inline]
-    fn jiggle_enabled(&self) -> bool {
-        matches!(
-            self.flat_step_policy,
-            FlatStepPolicy::MidpointWithJiggle { .. }
-        ) && !self.local_mode
-    }
-
-    #[inline]
-    fn jiggle_scale(&self) -> f64 {
-        match self.flat_step_policy {
-            FlatStepPolicy::MidpointWithJiggle { scale } => scale,
-            FlatStepPolicy::Strict => 0.0,
-        }
-    }
-
-    #[inline]
-    fn rescue_enabled(&self) -> bool {
-        !matches!(self.rescue_policy, RescuePolicy::Off) && !self.local_mode
-    }
-
-    #[inline]
-    fn refresh_local_mode(&mut self, g_norm: f64) {
-        let baseline = self.initial_grad_norm.max(self.tolerance).max(1e-16);
-        let gradient_small = g_norm <= 1e-2 * baseline;
-        let clean_successes = self.wolfe_clean_successes + self.bt_clean_successes;
-        self.local_mode = gradient_small || clean_successes >= 5;
-        if self.local_mode {
-            self.primary_strategy = LineSearchStrategy::StrongWolfe;
-            self.c1_adapt = self.c1;
-            self.c2_adapt = self.c2;
-            self.flat_accept_streak = 0;
-            self.curv_slack_scale = 1.0;
-            self.grad_drop_factor = 0.9;
-            self.gll.set_cap(1);
-        }
-    }
-
-    fn trust_region_dogleg(
-        &self,
-        b_inv: &Array2<f64>,
-        g: &Array1<f64>,
-        delta: f64,
-        active: Option<&[bool]>,
-    ) -> Option<(Array1<f64>, f64)> {
-        // Solve H z = g without full factorization (H = B_inv).
-        let n = b_inv.nrows();
-        let active = active.unwrap_or(&[]);
-        let use_mask = !active.is_empty();
-        if use_mask && !any_free_variables(active) {
-            return None;
-        }
-        let mean_diag = (0..n).map(|i| b_inv[[i, i]].abs()).sum::<f64>() / (n as f64);
-        let ridge = (1e-10 * mean_diag).max(1e-16);
-        let z = if use_mask {
-            cg_solve_masked_adaptive(b_inv, g, active, 50, 1e-10, ridge)?
-        } else {
-            cg_solve_adaptive(b_inv, g, 50, 1e-10, ridge)?
-        };
-        let gnorm2 = g.dot(g);
-        if !gnorm2.is_finite() || gnorm2 <= 0.0 {
-            return None;
-        }
-        let gHg = g.dot(&z).max(1e-16);
-        // Cauchy step
-        let tau = gnorm2 / gHg;
-        let p_u = -&(g * tau);
-        // Newton/BFGS step
-        let mut h_g = Array1::<f64>::zeros(n);
-        if use_mask {
-            masked_hv_inplace(b_inv, g, active, &mut h_g);
-        } else {
-            ndarray::linalg::general_mat_vec_mul(1.0, b_inv, g, 0.0, &mut h_g);
-        }
-        let p_b = -h_g;
-        let p_b_norm = p_b.dot(&p_b).sqrt();
-        if p_b_norm <= delta {
-            let pred_dec = self.trust_region_predicted_decrease(
-                b_inv,
-                g,
-                &p_b,
-                if use_mask { Some(active) } else { None },
-            )?;
-            return Some((p_b, pred_dec));
-        }
-        let p_u_norm = p_u.dot(&p_u).sqrt();
-        if p_u_norm >= delta {
-            let p = -g * (delta / gnorm2.sqrt());
-            let pred_dec = self.trust_region_predicted_decrease(
-                b_inv,
-                g,
-                &p,
-                if use_mask { Some(active) } else { None },
-            )?;
-            return Some((p, pred_dec));
-        }
-        // Dogleg along segment from pu to pb hitting boundary.
-        let s = &p_b - &p_u;
-        let a = s.dot(&s);
-        let b = 2.0 * p_u.dot(&s);
-        let c = p_u.dot(&p_u) - delta * delta;
-        let disc = b * b - 4.0 * a * c;
-        if !disc.is_finite() || disc < 0.0 {
-            return None;
-        }
-        let sqrt_disc = disc.sqrt();
-        let t1 = (-b - sqrt_disc) / (2.0 * a);
-        let t2 = (-b + sqrt_disc) / (2.0 * a);
-        // pick valid root in (0,1); if both, choose the smaller (more conservative)
-        let mut candidates: Vec<f64> = vec![];
-        if t1.is_finite() && t1 > 0.0 && t1 < 1.0 {
-            candidates.push(t1);
-        }
-        if t2.is_finite() && t2 > 0.0 && t2 < 1.0 {
-            candidates.push(t2);
-        }
-        let t: f64 = if !candidates.is_empty() {
-            candidates.into_iter().fold(1.0, f64::min)
-        } else {
-            0.5
-        };
-        let mut p = &p_u + &(s * t);
-        let p_norm = p.dot(&p).sqrt();
-        if p_norm.is_finite() && p_norm > delta && delta.is_finite() && delta > 0.0 {
-            p *= delta / p_norm;
-        }
-        let pred_dec = self.trust_region_predicted_decrease(
-            b_inv,
-            g,
-            &p,
-            if use_mask { Some(active) } else { None },
-        )?;
-        Some((p, pred_dec))
-    }
-
-    fn trust_region_predicted_decrease(
-        &self,
-        b_inv: &Array2<f64>,
-        g: &Array1<f64>,
-        s: &Array1<f64>,
-        active: Option<&[bool]>,
-    ) -> Option<f64> {
-        let n = b_inv.nrows();
-        let mean_diag = (0..n).map(|i| b_inv[[i, i]].abs()).sum::<f64>() / (n as f64);
-        let ridge = (1e-10 * mean_diag).max(1e-16);
-        let hs = if let Some(active) = active {
-            cg_solve_masked_adaptive(b_inv, s, active, 50, 1e-10, ridge)?
-        } else {
-            cg_solve_adaptive(b_inv, s, 50, 1e-10, ridge)?
-        };
-        let pred = g.dot(s) + 0.5 * s.dot(&hs);
-        let pred_dec = -pred;
-        if pred_dec.is_finite() && pred_dec > 0.0 {
-            Some(pred_dec)
-        } else {
-            None
-        }
-    }
-
     fn project_point(&self, x: &Array1<f64>) -> Array1<f64> {
         if let Some(bounds) = &self.bounds {
             bounds.project(x)
         } else {
             x.clone()
         }
-    }
-
-    // Tiny xorshift64* RNG for jiggling without external deps. Returns in [-1, 1].
-    fn next_rand_sym(&mut self) -> f64 {
-        let mut x = self.rng_state;
-        // xorshift64*
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        x = x.wrapping_mul(0x2545F4914F6CDD1Du64);
-        self.rng_state = x;
-        // Map to (0,1): use upper 53 bits to f64 fraction
-        let u = ((x >> 11) as f64) * (1.0 / (1u64 << 53) as f64);
-        2.0 * u - 1.0
     }
 
     fn run<ObjFn>(
@@ -9341,9 +8491,6 @@ impl BfgsCore {
         }
         let mut x_k = self.project_point(&self.x0);
         let mut oracle = FirstOrderCache::new(x_k.len());
-        if let Some(capacity) = self.value_probe_memo_capacity {
-            oracle.enable_probe_memo(capacity);
-        }
         let mut func_evals = 0;
         let mut grad_evals = 0;
         let mut b_inv_backup = Array2::<f64>::zeros((n, n));
@@ -9380,23 +8527,6 @@ impl BfgsCore {
             vec![false; n]
         };
 
-        if !matches!(self.primary_strategy, LineSearchStrategy::StrongWolfe)
-            && self.wolfe_fail_streak != 0
-        {
-            return Err(BfgsError::InternalInvariant {
-                message: "primary strategy mismatch with fail streak".to_string(),
-            });
-        }
-        if !self.gll.buf.is_empty() && self.gll.buf.len() > self.gll.cap {
-            return Err(BfgsError::InternalInvariant {
-                message: "GLL window exceeded capacity".to_string(),
-            });
-        }
-        if !self.trust_radius.is_finite() {
-            return Err(BfgsError::InternalInvariant {
-                message: "trust radius is non-finite".to_string(),
-            });
-        }
         let mut b_inv = if let Some(h0) = self.initial_b_inv.clone() {
             if h0.nrows() == n && h0.ncols() == n && h0.iter().all(|v| v.is_finite()) {
                 h0
@@ -9407,25 +8537,22 @@ impl BfgsCore {
             Array2::<f64>::eye(n)
         };
 
+        // Whether the metric is a multiple of the identity that no step has scaled yet. A step
+        // scales it before the first update (Nocedal and Wright, (6.20)). A diagonal or dense
+        // metric of the caller's says more than one step could, so it stays as it is.
+        let mut fresh_metric = match &self.initial_metric {
+            None => self.initial_b_inv.is_none(),
+            Some(InitialMetric::Identity | InitialMetric::Scalar(_)) => true,
+            Some(InitialMetric::Diagonal(_) | InitialMetric::DenseInverseHessian(_)) => false,
+        };
+        // The scale of a fresh start: the caller's, then the one of the latest step.
+        let mut metric_scale = match &self.initial_metric {
+            Some(InitialMetric::Scalar(scale)) => *scale,
+            _ => 1.0,
+        };
+
         let result = (|| {
-            // Initialize adaptive state
-            self.gll.clear();
-            self.gll.push(f_k);
-            self.global_best = Some(ProbeBest::new(&x_k, f_k, &g_k));
-            self.c1_adapt = self.c1;
-            self.c2_adapt = self.c2;
-            self.primary_strategy = LineSearchStrategy::StrongWolfe;
-            self.wolfe_fail_streak = 0;
-            // Initialize trust radius from gradient scale
             let g0_norm = g_proj_k.dot(&g_proj_k).sqrt();
-            self.initial_grad_norm = g0_norm;
-            self.local_mode = false;
-            let delta0 = if g0_norm.is_finite() && g0_norm > 0.0 {
-                (10.0 / g0_norm).min(1.0)
-            } else {
-                1.0
-            };
-            self.trust_radius = delta0;
             // Resolve the rich `gradient_tolerance` (if set) once using
             // the seed cost and initial projected gradient norm. Falls
             // back to the scalar `tolerance` field. The two BFGS
@@ -9443,12 +8570,7 @@ impl BfgsCore {
                 });
             }
 
-            let mut f_last_accepted = f_k;
             for k in 0..self.max_iterations {
-                // reset per-iteration state
-                self.nonfinite_seen = false;
-                self.chol_fail_iters = 0;
-                self.spd_fail_seen = false;
                 g_proj_k = self.projected_gradient(&x_k, &g_k);
                 let g_norm = g_proj_k.dot(&g_proj_k).sqrt();
                 if !g_norm.is_finite() {
@@ -9459,7 +8581,6 @@ impl BfgsCore {
                     );
                     return Err(BfgsError::GradientIsNaN);
                 }
-                self.refresh_local_mode(g_norm);
                 if g_norm < effective_tol {
                     let sol = Solution::gradient_based(
                         x_k,
@@ -9477,14 +8598,13 @@ impl BfgsCore {
                         },
                     );
                     log::info!(
-                        "[BFGS] Converged by gradient: iters={}, f={:.6e}, ||g||={:.3e}, fe={}, ge={}, Δ={:.3e}",
+                        "[BFGS] Converged by gradient: iters={}, f={:.6e}, ||g||={:.3e}, fe={}, ge={}",
                         k,
                         sol.final_value,
                         sol.final_gradient_norm
                             .expect("gradient-based solution must report gradient norm"),
                         sol.func_evals,
-                        sol.grad_evals,
-                        self.trust_radius
+                        sol.grad_evals
                     );
                     return Ok(sol);
                 }
@@ -9497,705 +8617,69 @@ impl BfgsCore {
                 let tiny_d = dnorm <= 1e-14 * (1.0 + x_k.dot(&x_k).sqrt());
                 let eps_dir = self.gradient_band.directional(&g_proj_k, &present_d_k);
                 if gdotd >= -eps_dir || tiny_d {
-                    log::warn!("[BFGS] Non-descent direction; resetting to -g and B_inv=I.");
-                    b_inv = Array2::eye(n);
-                    present_d_k = -g_proj_k.clone();
+                    log::warn!("[BFGS] Non-descent direction; starting afresh along -g.");
+                    b_inv = scaled_identity(n, metric_scale);
+                    fresh_metric = true;
+                    present_d_k = -metric_scale * &g_proj_k;
                     self.constrain_search_direction(&x_k, &active_mask, &mut present_d_k)?;
                 }
 
-                // --- Adaptive Hybrid Line Search Execution ---
                 let active_before = active_mask.clone();
-                let (alpha_k, mut f_next, mut g_next, f_evals, g_evals, mut accept_kind) = {
-                    let search_result = match self.primary_strategy {
-                        LineSearchStrategy::StrongWolfe => line_search(
-                            self,
-                            obj_fn,
-                            &mut oracle,
-                            &x_k,
-                            &present_d_k,
-                            f_k,
-                            &g_k,
-                            self.c1_adapt,
-                            self.c2_adapt,
-                        ),
-                        LineSearchStrategy::Backtracking => bfgs_backtracking_line_search(
-                            self,
-                            obj_fn,
-                            &mut oracle,
-                            &x_k,
-                            &present_d_k,
-                            f_k,
-                            &g_k,
-                        ),
-                    };
-
-                    match search_result {
-                        Ok(result) => {
-                            // Reset failure streak and relax toward canonical constants
-                            self.wolfe_fail_streak = 0;
-                            self.ls_failures_in_row = 0;
-                            // Drift c1/c2 back toward canonical quickly on success
-                            if self.wolfe_clean_successes >= 2 || self.bt_clean_successes >= 2 {
-                                self.c1_adapt = self.c1;
-                                self.c2_adapt = self.c2;
-                            } else {
-                                self.c1_adapt = (self.c1_adapt * 0.9).max(self.c1);
-                                self.c2_adapt = (self.c2_adapt * 1.1).min(self.c2);
+                let search = line_search(self, obj_fn, &mut oracle, &x_k, &present_d_k, f_k, &g_k);
+                let (alpha_k, f_next, g_next, f_evals, g_evals, accept_kind) = match search {
+                    Ok(step) => step,
+                    Err(failure) => {
+                        let (f_evals, g_evals) = failure.eval_counts();
+                        func_evals += f_evals;
+                        grad_evals += g_evals;
+                        let (max_attempts, failure_reason) = match failure {
+                            LineSearchError::MaxAttempts { attempts, .. } => {
+                                (attempts, LineSearchFailureReason::MaxAttempts)
                             }
-                            match self.primary_strategy {
-                                LineSearchStrategy::StrongWolfe => {
-                                    self.wolfe_clean_successes += 1;
-                                    self.bt_clean_successes = 0;
-                                    if self.wolfe_clean_successes >= 3 {
-                                        self.gll.set_cap(8);
-                                    }
-                                }
-                                LineSearchStrategy::Backtracking => {
-                                    self.bt_clean_successes += 1;
-                                    self.wolfe_clean_successes = 0;
-                                }
+                            LineSearchError::StepSizeTooSmall { .. } => {
+                                (WOLFE_MAX_ATTEMPTS, LineSearchFailureReason::StepSizeTooSmall)
                             }
-                            result
+                            LineSearchError::ObjectiveFailed { message, .. } => {
+                                return Err(BfgsError::ObjectiveFailed { message });
+                            }
+                        };
+                        // No trial along this direction decreases the function enough. The metric
+                        // chose the direction, so the search starts afresh along `-g`. Where that
+                        // fails too, there is nothing left to try.
+                        if !fresh_metric {
+                            log::debug!("[BFGS] Line search failed at iter {k}; starting afresh.");
+                            b_inv = scaled_identity(n, metric_scale);
+                            fresh_metric = true;
+                            continue;
                         }
-                        Err(e) => {
-                            // Attribute the failed primary line-search's eval cost to the
-                            // run totals before fallback. Otherwise diagnostics undercount
-                            // exactly the failure modes that drive wall time.
-                            let (fe, ge) = e.eval_counts();
-                            func_evals += fe;
-                            grad_evals += ge;
-                            // The primary strategy failed.
-                            match e {
-                                LineSearchError::StepSizeTooSmall { .. } => {
-                                    log::debug!("[BFGS] Line search failed: step size too small.");
-                                }
-                                LineSearchError::MaxAttempts { attempts, .. } => {
-                                    log::debug!(
-                                        "[BFGS] Line search failed: max attempts reached ({attempts})."
-                                    );
-                                }
-                                LineSearchError::ObjectiveFailed { message, .. } => {
-                                    return Err(BfgsError::ObjectiveFailed { message });
-                                }
-                            }
-                            // Attempt fallback if the primary strategy was StrongWolfe.
-                            if matches!(self.primary_strategy, LineSearchStrategy::StrongWolfe) {
-                                let streak = self.wolfe_fail_streak + 1;
-                                self.wolfe_fail_streak = streak;
-                                log::warn!(
-                                    "[BFGS Adaptive] Strong Wolfe failed at iter {}. Falling back to Backtracking.",
-                                    k
-                                );
-                                // Adapt c1/c2 on failures
-                                if streak == 1 {
-                                    self.c2_adapt = 0.5;
-                                }
-                                if streak >= 2 {
-                                    self.c2_adapt = 0.1;
-                                    self.c1_adapt = 1e-3;
-                                }
-                                self.ls_failures_in_row += 1;
-                                if self.ls_failures_in_row >= 2 {
-                                    self.gll.set_cap(10);
-                                }
-                                let fallback_result = bfgs_backtracking_line_search(
-                                    self,
-                                    obj_fn,
-                                    &mut oracle,
-                                    &x_k,
-                                    &present_d_k,
-                                    f_k,
-                                    &g_k,
-                                );
-                                if let Ok(result) = fallback_result {
-                                    // Fallback succeeded.
-                                    result
-                                } else {
-                                    // The fallback also failed. Terminate with the informative error.
-                                    // First, attribute the failed line-search's eval cost to the
-                                    // run totals — otherwise the reported func_evals/grad_evals
-                                    // silently drop the failure path that actually drove wall time.
-                                    if let Err(ref e) = fallback_result {
-                                        let (fe, ge) = e.eval_counts();
-                                        func_evals += fe;
-                                        grad_evals += ge;
-                                    }
-                                    let (max_attempts, failure_reason) = match fallback_result {
-                                        Err(LineSearchError::MaxAttempts { attempts, .. }) => {
-                                            (attempts, LineSearchFailureReason::MaxAttempts)
-                                        }
-                                        Err(LineSearchError::StepSizeTooSmall { .. }) => (
-                                            BACKTRACKING_MAX_ATTEMPTS,
-                                            LineSearchFailureReason::StepSizeTooSmall,
-                                        ),
-                                        Err(LineSearchError::ObjectiveFailed {
-                                            message, ..
-                                        }) => {
-                                            return Err(BfgsError::ObjectiveFailed { message });
-                                        }
-                                        Ok(_) => unreachable!(
-                                            "entered fallback failure branch with Ok line-search result"
-                                        ),
-                                    };
-                                    // Salvage best point seen during line search if any
-                                    if let Some(b) = self.global_best.clone() {
-                                        let epsF = self.value_gap_band(f_k, b.f);
-                                        let gk_norm = g_proj_k.dot(&g_proj_k).sqrt();
-                                        let gb_proj = self.projected_gradient(&b.x, &b.g);
-                                        let gb_norm = gb_proj.dot(&gb_proj).sqrt();
-                                        let drop_factor = self.grad_drop_factor;
-                                        if (b.f <= f_k + epsF && gb_norm <= drop_factor * gk_norm)
-                                            || (b.f < f_k - epsF)
-                                        {
-                                            let rel_impr = (f_k - b.f).abs() / (1.0 + f_k.abs());
-                                            if self.update_no_improve_streak(rel_impr)
-                                                && self
-                                                    .stagnation_converged(&gb_proj, effective_tol)
-                                            {
-                                                return Ok(Solution::gradient_based(
-                                                    b.x.clone(),
-                                                    b.f,
-                                                    b.g.clone(),
-                                                    gb_norm,
-                                                    None,
-                                                    k,
-                                                    func_evals,
-                                                    grad_evals,
-                                                    0,
-                                                    TerminationReason::GradientTolerance {
-                                                        grad_norm: gb_norm,
-                                                        threshold: effective_tol,
-                                                    },
-                                                ));
-                                            }
-                                            x_k = self.project_point(&b.x);
-                                            f_k = b.f;
-                                            g_k = b.g.clone();
-                                            g_proj_k = gb_proj;
-                                            if let Some(bounds) = &self.bounds {
-                                                active_mask = bounds.active_mask(&x_k, &g_k);
-                                            }
-                                            for i in 0..n {
-                                                b_inv[[i, i]] *= 1.0 + 1e-3;
-                                            }
-                                            continue;
-                                        }
-                                    }
-                                    // Try full trust-region dogleg fallback before giving up
-                                    if let Some((x_new, f_new, g_new)) = self.try_trust_region_step(
-                                        obj_fn,
-                                        &mut oracle,
-                                        &mut b_inv,
-                                        &x_k,
-                                        f_k,
-                                        &g_k,
-                                        &mut func_evals,
-                                        &mut grad_evals,
-                                    ) {
-                                        let g_proj_new = self.projected_gradient(&x_new, &g_new);
-                                        let rel_impr = (f_k - f_new).abs() / (1.0 + f_k.abs());
-                                        if self.update_no_improve_streak(rel_impr)
-                                            && self.stagnation_converged(&g_proj_new, effective_tol)
-                                        {
-                                            return Ok(Solution::gradient_based(
-                                                x_new,
-                                                f_new,
-                                                g_new,
-                                                g_proj_new.dot(&g_proj_new).sqrt(),
-                                                None,
-                                                k + 1,
-                                                func_evals,
-                                                grad_evals,
-                                                0,
-                                                TerminationReason::GradientTolerance {
-                                                    grad_norm: g_proj_new.dot(&g_proj_new).sqrt(),
-                                                    threshold: effective_tol,
-                                                },
-                                            ));
-                                        }
-                                        x_k = x_new;
-                                        f_k = f_new;
-                                        g_k = g_new;
-                                        g_proj_k = g_proj_new;
-                                        if let Some(bounds) = &self.bounds {
-                                            active_mask = bounds.active_mask(&x_k, &g_k);
-                                        }
-                                        self.ls_failures_in_row = 0;
-                                        continue;
-                                    }
-                                    self.trust_radius = (self.trust_radius * 0.7).max(1e-12);
-                                    if self.nonfinite_seen {
-                                        let mut ls = Solution::gradient_based(
-                                            x_k.clone(),
-                                            f_k,
-                                            g_k.clone(),
-                                            g_norm,
-                                            None,
-                                            k,
-                                            func_evals,
-                                            grad_evals,
-                                            0,
-                                            TerminationReason::LineSearchFailed {
-                                                grad_norm: g_norm,
-                                            },
-                                        );
-                                        if let Some(b) = self.global_best.as_ref()
-                                            && b.f < f_k - self.value_gap_band(f_k, b.f)
-                                        {
-                                            let gb_proj = self.projected_gradient(&b.x, &b.g);
-                                            ls = Solution::gradient_based(
-                                                b.x.clone(),
-                                                b.f,
-                                                b.g.clone(),
-                                                gb_proj.dot(&gb_proj).sqrt(),
-                                                None,
-                                                k,
-                                                func_evals,
-                                                grad_evals,
-                                                0,
-                                                TerminationReason::LineSearchFailed {
-                                                    grad_norm: gb_proj.dot(&gb_proj).sqrt(),
-                                                },
-                                            );
-                                        }
-                                        log::warn!(
-                                            "[BFGS] Line search failed at iter {} (nonfinite seen), fe={}, ge={}, Δ={:.3e}",
-                                            k,
-                                            func_evals,
-                                            grad_evals,
-                                            self.trust_radius
-                                        );
-                                        return Err(BfgsError::LineSearchFailed {
-                                            last_solution: Box::new(ls),
-                                            max_attempts,
-                                            failure_reason,
-                                            last_armijo_miss: self.last_armijo_miss.get(),
-                                        });
-                                    }
-                                    if self.ls_failures_in_row >= 2 {
-                                        let ls = Solution::gradient_based(
-                                            x_k.clone(),
-                                            f_k,
-                                            g_k.clone(),
-                                            g_norm,
-                                            None,
-                                            k,
-                                            func_evals,
-                                            grad_evals,
-                                            0,
-                                            TerminationReason::LineSearchFailed {
-                                                grad_norm: g_norm,
-                                            },
-                                        );
-                                        return Err(BfgsError::LineSearchFailed {
-                                            last_solution: Box::new(ls),
-                                            max_attempts,
-                                            failure_reason,
-                                            last_armijo_miss: self.last_armijo_miss.get(),
-                                        });
-                                    }
-                                    continue;
-                                }
-                            } else {
-                                // The robust Backtracking strategy has failed. This is a critical problem.
-                                // Reset the Hessian and try one last time with a steepest descent direction.
-                                //
-                                // CRITICAL: use the *projected* gradient and route through
-                                // `constrain_search_direction`. Otherwise the reset direction
-                                // ignores the active-set mask, bound clamping, AND the per-axis
-                                // step caps installed via `with_axis_step_caps`; a single bad
-                                // BFGS direction can then trigger a reset that takes an
-                                // unbounded raw-gradient step.
-                                self.ls_failures_in_row += 1;
-                                log::error!(
-                                    "[BFGS Adaptive] CRITICAL: Backtracking failed at iter {}. Resetting Hessian.",
-                                    k
-                                );
-                                b_inv = Array2::<f64>::eye(n);
-                                let g_proj_now = self.projected_gradient(&x_k, &g_k);
-                                present_d_k = -g_proj_now;
-                                self.constrain_search_direction(
-                                    &x_k,
-                                    &active_mask,
-                                    &mut present_d_k,
-                                )?;
-                                let fallback_result = bfgs_backtracking_line_search(
-                                    self,
-                                    obj_fn,
-                                    &mut oracle,
-                                    &x_k,
-                                    &present_d_k,
-                                    f_k,
-                                    &g_k,
-                                );
-                                if let Ok(result) = fallback_result {
-                                    result
-                                } else {
-                                    if let Err(ref e) = fallback_result {
-                                        let (fe, ge) = e.eval_counts();
-                                        func_evals += fe;
-                                        grad_evals += ge;
-                                    }
-                                    let (max_attempts, failure_reason) = match fallback_result {
-                                        Err(LineSearchError::MaxAttempts { attempts, .. }) => {
-                                            (attempts, LineSearchFailureReason::MaxAttempts)
-                                        }
-                                        Err(LineSearchError::StepSizeTooSmall { .. }) => (
-                                            BACKTRACKING_MAX_ATTEMPTS,
-                                            LineSearchFailureReason::StepSizeTooSmall,
-                                        ),
-                                        Err(LineSearchError::ObjectiveFailed {
-                                            message, ..
-                                        }) => {
-                                            return Err(BfgsError::ObjectiveFailed { message });
-                                        }
-                                        Ok(_) => unreachable!(
-                                            "entered fallback failure branch with Ok line-search result"
-                                        ),
-                                    };
-                                    // Full trust-region dogleg fallback
-                                    if let Some((x_new, f_new, g_new)) = self.try_trust_region_step(
-                                        obj_fn,
-                                        &mut oracle,
-                                        &mut b_inv,
-                                        &x_k,
-                                        f_k,
-                                        &g_k,
-                                        &mut func_evals,
-                                        &mut grad_evals,
-                                    ) {
-                                        let g_proj_new = self.projected_gradient(&x_new, &g_new);
-                                        let rel_impr = (f_k - f_new).abs() / (1.0 + f_k.abs());
-                                        if self.update_no_improve_streak(rel_impr)
-                                            && self.stagnation_converged(&g_proj_new, effective_tol)
-                                        {
-                                            return Ok(Solution::gradient_based(
-                                                x_new,
-                                                f_new,
-                                                g_new,
-                                                g_proj_new.dot(&g_proj_new).sqrt(),
-                                                None,
-                                                k + 1,
-                                                func_evals,
-                                                grad_evals,
-                                                0,
-                                                TerminationReason::GradientTolerance {
-                                                    grad_norm: g_proj_new.dot(&g_proj_new).sqrt(),
-                                                    threshold: effective_tol,
-                                                },
-                                            ));
-                                        }
-                                        x_k = x_new;
-                                        f_k = f_new;
-                                        g_k = g_new;
-                                        g_proj_k = g_proj_new;
-                                        if let Some(bounds) = &self.bounds {
-                                            active_mask = bounds.active_mask(&x_k, &g_k);
-                                        }
-                                        self.ls_failures_in_row = 0;
-                                        continue;
-                                    }
-                                    if let Some(b) = self.global_best.clone() {
-                                        let epsF = self.value_gap_band(f_k, b.f);
-                                        let gk_norm = g_proj_k.dot(&g_proj_k).sqrt();
-                                        let gb_proj = self.projected_gradient(&b.x, &b.g);
-                                        let gb_norm = gb_proj.dot(&gb_proj).sqrt();
-                                        let drop_factor = self.grad_drop_factor;
-                                        if (b.f <= f_k + epsF && gb_norm <= drop_factor * gk_norm)
-                                            || (b.f < f_k - epsF)
-                                        {
-                                            let rel_impr = (f_k - b.f).abs() / (1.0 + f_k.abs());
-                                            if self.update_no_improve_streak(rel_impr)
-                                                && self
-                                                    .stagnation_converged(&gb_proj, effective_tol)
-                                            {
-                                                return Ok(Solution::gradient_based(
-                                                    b.x.clone(),
-                                                    b.f,
-                                                    b.g.clone(),
-                                                    gb_norm,
-                                                    None,
-                                                    k,
-                                                    func_evals,
-                                                    grad_evals,
-                                                    0,
-                                                    TerminationReason::GradientTolerance {
-                                                        grad_norm: gb_norm,
-                                                        threshold: effective_tol,
-                                                    },
-                                                ));
-                                            }
-                                            x_k = self.project_point(&b.x);
-                                            f_k = b.f;
-                                            g_k = b.g.clone();
-                                            g_proj_k = gb_proj;
-                                            if let Some(bounds) = &self.bounds {
-                                                active_mask = bounds.active_mask(&x_k, &g_k);
-                                            }
-                                            for i in 0..n {
-                                                b_inv[[i, i]] *= 1.0 + 1e-3;
-                                            }
-                                            continue;
-                                        }
-                                    }
-                                    self.trust_radius = (self.trust_radius * 0.7).max(1e-12);
-                                    if self.nonfinite_seen {
-                                        let mut ls = Solution::gradient_based(
-                                            x_k.clone(),
-                                            f_k,
-                                            g_k.clone(),
-                                            g_norm,
-                                            None,
-                                            k,
-                                            func_evals,
-                                            grad_evals,
-                                            0,
-                                            TerminationReason::LineSearchFailed {
-                                                grad_norm: g_norm,
-                                            },
-                                        );
-                                        if let Some(b) = self.global_best.as_ref()
-                                            && b.f < f_k - self.value_gap_band(f_k, b.f)
-                                        {
-                                            let b_proj = self.projected_gradient(&b.x, &b.g);
-                                            ls = Solution::gradient_based(
-                                                b.x.clone(),
-                                                b.f,
-                                                b.g.clone(),
-                                                b_proj.dot(&b_proj).sqrt(),
-                                                None,
-                                                k,
-                                                func_evals,
-                                                grad_evals,
-                                                0,
-                                                TerminationReason::LineSearchFailed {
-                                                    grad_norm: b_proj.dot(&b_proj).sqrt(),
-                                                },
-                                            );
-                                        }
-                                        log::warn!(
-                                            "[BFGS] Line search failed at iter {} (nonfinite seen), fe={}, ge={}, Δ={:.3e}",
-                                            k,
-                                            func_evals,
-                                            grad_evals,
-                                            self.trust_radius
-                                        );
-                                        return Err(BfgsError::LineSearchFailed {
-                                            last_solution: Box::new(ls),
-                                            max_attempts,
-                                            failure_reason,
-                                            last_armijo_miss: self.last_armijo_miss.get(),
-                                        });
-                                    }
-                                    if self.ls_failures_in_row >= 2 {
-                                        let ls = Solution::gradient_based(
-                                            x_k.clone(),
-                                            f_k,
-                                            g_k.clone(),
-                                            g_norm,
-                                            None,
-                                            k,
-                                            func_evals,
-                                            grad_evals,
-                                            0,
-                                            TerminationReason::LineSearchFailed {
-                                                grad_norm: g_norm,
-                                            },
-                                        );
-                                        return Err(BfgsError::LineSearchFailed {
-                                            last_solution: Box::new(ls),
-                                            max_attempts,
-                                            failure_reason,
-                                            last_armijo_miss: self.last_armijo_miss.get(),
-                                        });
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
+                        log::warn!(
+                            "[BFGS] Line search failed at iter {k}: f={f_k:.6e}, ||g||={g_norm:.3e}, fe={func_evals}, ge={grad_evals}"
+                        );
+                        return Err(BfgsError::LineSearchFailed {
+                            last_solution: Box::new(Solution::gradient_based(
+                                x_k,
+                                f_k,
+                                g_k,
+                                g_norm,
+                                None,
+                                k,
+                                func_evals,
+                                grad_evals,
+                                0,
+                                TerminationReason::LineSearchFailed { grad_norm: g_norm },
+                            )),
+                            max_attempts,
+                            failure_reason,
+                            last_armijo_miss: self.last_armijo_miss.get(),
+                        });
                     }
                 };
-
-                // Optional coordinate rescue after consecutive flat accepts
-                let mut s_override: Option<Array1<f64>> = None;
-                let mut rescued = false;
-                if self.rescue_enabled() {
-                    let epsF_iter = self.value_gap_band(f_k, f_next);
-                    let flat_now = (f_next - f_k).abs() <= epsF_iter;
-                    if flat_now && self.flat_accept_streak >= 2 {
-                        let x_base = self.project_point(&(&x_k + &(alpha_k * &present_d_k)));
-                        let g_proj_base = self.projected_gradient(&x_base, &g_next);
-                        let gnext_norm0 = g_proj_base.iter().map(|v| v * v).sum::<f64>().sqrt();
-                        let delta = self.trust_radius;
-                        let eta = (0.2 * delta).min(1.0 / (1.0 + gnext_norm0));
-                        if eta.is_finite() && eta > 0.0 {
-                            let n = x_k.len();
-                            let mut best_x = None;
-                            let mut best_f = f_next;
-                            let mut best_g = g_next.clone();
-                            // Budgeted coordinate subset selection
-                            let k = n.min(8);
-                            let mut idx: Vec<usize> = (0..n).collect();
-                            idx.sort_by(|&i, &j| {
-                                g_next[i]
-                                    .abs()
-                                    .partial_cmp(&g_next[j].abs())
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                                    .reverse()
-                            });
-                            let (use_hybrid, pool_mult, rescue_heads) = match self.rescue_policy {
-                                RescuePolicy::Off => (false, 1.0, 0),
-                                RescuePolicy::CoordinateHybrid { pool_mult, heads } => {
-                                    (true, pool_mult, heads)
-                                }
-                            };
-                            let m = (pool_mult * (k as f64)).round() as usize;
-                            let m = m.min(n).max(k);
-                            let heads = rescue_heads.min(k).min(m);
-                            let mut chosen: Vec<usize> = Vec::new();
-                            // Always include top heads
-                            for &i in idx.iter().take(heads) {
-                                chosen.push(i);
-                            }
-                            if use_hybrid {
-                                // Sample remaining from next (heads..m)
-                                let mut pool: Vec<usize> =
-                                    idx.iter().cloned().skip(heads).take(m - heads).collect();
-                                while chosen.len() < k && !pool.is_empty() {
-                                    // xorshift-based index
-                                    let r = (self.rng_state >> 1) as usize;
-                                    let t = r % pool.len();
-                                    let pick = pool.swap_remove(t);
-                                    chosen.push(pick);
-                                    // advance rng
-                                    let _ = self.next_rand_sym();
-                                }
-                            } else {
-                                for &i in idx.iter().skip(heads).take(k - heads) {
-                                    chosen.push(i);
-                                }
-                            }
-                            for &i in &chosen {
-                                for &sgn in &[-1.0, 1.0] {
-                                    let mut x_try = x_base.clone();
-                                    x_try[i] += sgn * eta; // coordinate poke from x_next
-                                    x_try = self.project_point(&x_try);
-                                    let (f_try, g_try) = match bfgs_eval_cost_grad(
-                                        &mut oracle,
-                                        obj_fn,
-                                        &x_try,
-                                        &mut func_evals,
-                                        &mut grad_evals,
-                                    ) {
-                                        Ok(sample) => sample,
-                                        Err(err) if err.is_recoverable() => continue,
-                                        Err(err) => {
-                                            let message = err.into_message();
-                                            return Err(BfgsError::ObjectiveFailed { message });
-                                        }
-                                    };
-                                    if !f_try.is_finite() || g_try.iter().any(|v| !v.is_finite()) {
-                                        continue;
-                                    }
-                                    let g_proj_try = self.projected_gradient(&x_try, &g_try);
-                                    let g_try_norm = g_proj_try.dot(&g_proj_try).sqrt();
-                                    let f_thresh = f_k.min(f_next) + epsF_iter;
-                                    let s_trial = &x_try - &x_k;
-                                    let descent_ok = g_proj_k.dot(&s_trial)
-                                        <= -self.gradient_band.directional(&g_proj_k, &s_trial);
-                                    let f_ok = f_try <= f_thresh;
-                                    let g_ok = g_try_norm <= self.grad_drop_factor * gnext_norm0;
-                                    if (f_ok || g_ok) && descent_ok && f_try <= best_f {
-                                        best_f = f_try;
-                                        best_x = Some(x_try.clone());
-                                        best_g = g_try.clone();
-                                    }
-                                }
-                            }
-                            if let Some(xb) = best_x {
-                                // Enforce trust radius on the rescue step
-                                let mut s_tmp = &xb - &x_k;
-                                let s_norm = s_tmp.dot(&s_tmp).sqrt();
-                                let delta = self.trust_radius;
-                                if s_norm.is_finite()
-                                    && s_norm > delta
-                                    && delta.is_finite()
-                                    && delta > 0.0
-                                {
-                                    let scale = delta / s_norm;
-                                    let x_scaled = &x_k + &(s_tmp.mapv(|v| v * scale));
-                                    let x_scaled = self.project_point(&x_scaled);
-                                    let (f_s, g_s) = match bfgs_eval_cost_grad(
-                                        &mut oracle,
-                                        obj_fn,
-                                        &x_scaled,
-                                        &mut func_evals,
-                                        &mut grad_evals,
-                                    ) {
-                                        Ok(sample) => sample,
-                                        Err(err) if err.is_recoverable() => {
-                                            (f64::NAN, Array1::zeros(x_scaled.len()))
-                                        }
-                                        Err(err) => {
-                                            let message = err.into_message();
-                                            return Err(BfgsError::ObjectiveFailed { message });
-                                        }
-                                    };
-                                    if f_s.is_finite() && g_s.iter().all(|v| v.is_finite()) {
-                                        s_tmp = &x_scaled - &x_k;
-                                        f_next = f_s;
-                                        g_next = g_s;
-                                    } else {
-                                        // fall back to original xb
-                                        f_next = best_f;
-                                        g_next = best_g.clone();
-                                    }
-                                } else {
-                                    f_next = best_f;
-                                    g_next = best_g.clone();
-                                }
-                                s_override = Some(s_tmp);
-                                rescued = true;
-                                accept_kind = AcceptKind::Rescue;
-                                self.flat_accept_streak = 0;
-                            }
-                        }
-                    }
-                }
-
-                // The "Learner" part: promote Backtracking if Wolfe keeps failing.
-                if self.wolfe_fail_streak >= Self::FALLBACK_THRESHOLD {
-                    log::warn!(
-                        "[BFGS Adaptive] Fallback streak ({}) reached. Switching primary to Backtracking.",
-                        self.wolfe_fail_streak
-                    );
-                    self.primary_strategy = LineSearchStrategy::Backtracking;
-                    self.wolfe_fail_streak = 0;
-                }
-                // Switch back to StrongWolfe after a run of clean backtracking successes
-                if matches!(self.primary_strategy, LineSearchStrategy::Backtracking)
-                    && self.bt_clean_successes >= 3
-                    && self.wolfe_fail_streak == 0
-                {
-                    log::info!(
-                        "[BFGS Adaptive] Backtracking succeeded cleanly ({} iters); switching back to StrongWolfe.",
-                        self.bt_clean_successes
-                    );
-                    self.primary_strategy = LineSearchStrategy::StrongWolfe;
-                    self.bt_clean_successes = 0;
-                    self.gll.set_cap(8);
-                }
 
                 func_evals += f_evals;
                 grad_evals += g_evals;
 
-                let mut s_k = if let Some(ref s) = s_override {
-                    s.clone()
-                } else {
-                    alpha_k * &present_d_k
-                };
-                let x_next = self.project_point(&(x_k.clone() + &s_k));
-                s_k = &x_next - &x_k;
+                let x_next = self.project_point(&(&x_k + &(alpha_k * &present_d_k)));
+                let mut s_k = &x_next - &x_k;
                 let g_proj_next = self.projected_gradient(&x_next, &g_next);
                 let active_after = if let Some(bounds) = &self.bounds {
                     bounds.active_mask(&x_next, &g_next)
@@ -10203,35 +8687,6 @@ impl BfgsCore {
                     vec![false; n]
                 };
                 let step_len = s_k.dot(&s_k).sqrt();
-                if step_len.is_finite() && step_len > 0.0 {
-                    if step_len >= 0.9 * self.trust_radius {
-                        self.trust_radius = (self.trust_radius * 1.5).min(1e6);
-                    } else {
-                        self.trust_radius = (self.trust_radius * 1.1).min(1e6);
-                    }
-                }
-
-                let rel_impr = (f_last_accepted - f_next).abs() / (1.0 + f_last_accepted.abs());
-                if self.update_no_improve_streak(rel_impr)
-                    && self.stagnation_converged(&g_proj_next, effective_tol)
-                {
-                    return Ok(Solution::gradient_based(
-                        x_next.clone(),
-                        f_next,
-                        g_next.clone(),
-                        g_proj_next.dot(&g_proj_next).sqrt(),
-                        None,
-                        k + 1,
-                        func_evals,
-                        grad_evals,
-                        0,
-                        TerminationReason::GradientTolerance {
-                            grad_norm: g_proj_next.dot(&g_proj_next).sqrt(),
-                            threshold: effective_tol,
-                        },
-                    ));
-                }
-
                 // Gradient-independent cost-stall exit.
                 // Fold this accepted iterate into the guard, using the
                 // bound-PROJECTED gradient norm (the KKT residual) so a
@@ -10300,22 +8755,6 @@ impl BfgsCore {
                     }
                 }
 
-                // Update adaptive curvature slack scale and gradient drop factor based on flats
-                let f_ok_flat = (f_next - f_k).abs() <= self.value_gap_band(f_k, f_next)
-                    || (f_next - f_k).abs() <= self.tol_f_rel * (1.0 + f_k.abs());
-                if f_ok_flat {
-                    self.flat_accept_streak += 1;
-                } else {
-                    self.flat_accept_streak = 0;
-                }
-                if self.flat_accept_streak >= 2 {
-                    self.curv_slack_scale = (self.curv_slack_scale * 0.5).max(0.1);
-                    self.grad_drop_factor = 0.95;
-                } else {
-                    self.curv_slack_scale = 1.0;
-                    self.grad_drop_factor = 0.9;
-                }
-
                 let mut y_k = &g_next - &g_k;
 
                 if self.bounds.is_some() {
@@ -10332,93 +8771,82 @@ impl BfgsCore {
                 let sy = s_k.dot(&y_k);
                 let mut update_status = "applied";
 
-                if k == 0 && self.initial_b_inv.is_none() {
-                    // First-step Barzilai-Borwein scaling: γ = sᵀy / yᵀy, which
-                    // is the optimal step in the steepest-descent metric and a
-                    // standard L-BFGS warm-start. We OVERWRITE the inverse-Hessian
-                    // approximation with γI here only when no user-supplied
-                    // initial metric is in effect. If the caller provided one
-                    // via `with_initial_metric` / `with_initial_inverse_hessian`,
-                    // discarding it would silently defeat the whole point of the
-                    // builder method — the caller has more information than the
-                    // single-step Barzilai-Borwein estimate.
-                    let yy = y_k.dot(&y_k);
-                    let mut scale = if sy > 1e-12 && yy > 0.0 { sy / yy } else { 1.0 };
-                    if !scale.is_finite() {
-                        scale = 1.0;
+                // The scale of a fresh metric is the inverse curvature along the step. A step that
+                // didn't reach the curvature condition says little about it, so its own length
+                // sets the scale, unless a refused trial cut it short.
+                let own_length =
+                    !matches!(accept_kind, AcceptKind::StrongWolfe) && !self.trial_refused;
+                let step_scale = if own_length {
+                    s_k.dot(&s_k).sqrt() / g_norm
+                } else {
+                    sy / y_k.dot(&y_k)
+                };
+                if step_scale.is_finite() && step_scale > 0.0 {
+                    metric_scale = step_scale;
+                    if fresh_metric {
+                        b_inv = scaled_identity(n, metric_scale);
                     }
-                    scale = scale.clamp(1e-3, 1e3);
-                    b_inv = Array2::eye(n) * scale;
                 }
+                fresh_metric = false;
 
                 // Powell-damped inverse BFGS update (keep SPD).
                 let s_norm = s_k.dot(&s_k).sqrt();
                 if s_norm > 1e-14 {
-                    if !rescued {
-                        // Compute B s via CG on H (since H = B^{-1}) for Powell damping.
-                        let mean_diag =
-                            (0..n).map(|i| b_inv[[i, i]].abs()).sum::<f64>() / (n as f64);
-                        let ridge = (1e-10 * mean_diag).max(1e-16);
-                        if let Some(h_s) = cg_solve_adaptive(&b_inv, &s_k, 25, 1e-10, ridge) {
-                            let s_h_s = s_k.dot(&h_s);
-                            let denom_raw = s_h_s - sy;
-                            let denom = if denom_raw <= 0.0 { 1e-16 } else { denom_raw };
-                            // Powell damping: blend y and B s so that s^T y_tilde is sufficiently positive.
-                            let theta_raw = if sy < 0.2 * s_h_s {
-                                (0.8 * s_h_s) / denom
-                            } else {
-                                1.0
-                            };
-                            let theta = theta_raw.clamp(0.0, 1.0);
-                            let mut y_tilde = &y_k * theta + &h_s * (1.0 - theta);
-                            let mut sty = s_k.dot(&y_tilde);
-                            let mut y_norm = y_tilde.dot(&y_tilde).sqrt();
-                            let s_norm2 = s_norm * s_norm;
-                            let kappa = 1e-4;
-                            let min_curv = kappa * s_norm * y_norm;
-                            if sty < min_curv {
-                                let beta = (min_curv - sty) / s_norm2;
-                                y_tilde = &y_tilde + &s_k * beta;
-                                sty = s_k.dot(&y_tilde);
-                                y_norm = y_tilde.dot(&y_tilde).sqrt();
-                            }
-                            let rel = if s_norm > 0.0 && y_norm > 0.0 {
-                                sty / (s_norm * y_norm)
-                            } else {
-                                0.0
-                            };
-                            if !sty.is_finite() || rel < 1e-8 {
-                                log::warn!(
-                                    "[BFGS] s^T y_tilde non-positive/tiny; skipping update and inflating diag."
-                                );
-                                update_status = "skipped";
-                                self.chol_fail_iters += 1;
-                                for i in 0..n {
-                                    b_inv[[i, i]] *= 1.0 + 1e-3;
-                                }
-                            } else if !apply_inverse_bfgs_update_in_place(
-                                &mut b_inv,
-                                &s_k,
-                                &y_tilde,
-                                &mut b_inv_backup,
-                            ) {
-                                b_inv.assign(&b_inv_backup);
-                                for i in 0..n {
-                                    b_inv[[i, i]] += 1e-6;
-                                }
-                                update_status = "reverted";
-                            }
+                    // Compute B s via CG on H (since H = B^{-1}) for Powell damping.
+                    let mean_diag =
+                        (0..n).map(|i| b_inv[[i, i]].abs()).sum::<f64>() / (n as f64);
+                    let ridge = (1e-10 * mean_diag).max(1e-16);
+                    if let Some(h_s) = cg_solve_adaptive(&b_inv, &s_k, 25, 1e-10, ridge) {
+                        let s_h_s = s_k.dot(&h_s);
+                        let denom_raw = s_h_s - sy;
+                        let denom = if denom_raw <= 0.0 { 1e-16 } else { denom_raw };
+                        // Powell damping: blend y and B s so that s^T y_tilde is sufficiently positive.
+                        let theta_raw = if sy < 0.2 * s_h_s {
+                            (0.8 * s_h_s) / denom
                         } else {
-                            self.chol_fail_iters += 1;
-                            self.spd_fail_seen = true;
+                            1.0
+                        };
+                        let theta = theta_raw.clamp(0.0, 1.0);
+                        let mut y_tilde = &y_k * theta + &h_s * (1.0 - theta);
+                        let mut sty = s_k.dot(&y_tilde);
+                        let mut y_norm = y_tilde.dot(&y_tilde).sqrt();
+                        let s_norm2 = s_norm * s_norm;
+                        let kappa = 1e-4;
+                        let min_curv = kappa * s_norm * y_norm;
+                        if sty < min_curv {
+                            let beta = (min_curv - sty) / s_norm2;
+                            y_tilde = &y_tilde + &s_k * beta;
+                            sty = s_k.dot(&y_tilde);
+                            y_norm = y_tilde.dot(&y_tilde).sqrt();
+                        }
+                        let rel = if s_norm > 0.0 && y_norm > 0.0 {
+                            sty / (s_norm * y_norm)
+                        } else {
+                            0.0
+                        };
+                        if !sty.is_finite() || rel < 1e-8 {
                             log::warn!(
-                                "[BFGS] B_inv not SPD after ridge; skipping update this iter."
+                                "[BFGS] s^T y_tilde non-positive/tiny; skipping update and inflating diag."
                             );
                             update_status = "skipped";
+                            for i in 0..n {
+                                b_inv[[i, i]] *= 1.0 + 1e-3;
+                            }
+                        } else if !apply_inverse_bfgs_update_in_place(
+                            &mut b_inv,
+                            &s_k,
+                            &y_tilde,
+                            &mut b_inv_backup,
+                        ) {
+                            b_inv.assign(&b_inv_backup);
+                            for i in 0..n {
+                                b_inv[[i, i]] += 1e-6;
+                            }
+                            update_status = "reverted";
                         }
                     } else {
-                        log::info!(
-                            "[BFGS] Coordinate rescue used; skipping inverse update this iter."
+                        log::warn!(
+                            "[BFGS] B_inv not SPD after ridge; skipping update this iter."
                         );
                         update_status = "skipped";
                     }
@@ -10448,15 +8876,6 @@ impl BfgsCore {
                         }
                     }
 
-                    if self.spd_fail_seen && self.chol_fail_iters >= 2 {
-                        let sy = s_k.dot(&y_k);
-                        let yy = y_k.dot(&y_k);
-                        let mut lambda = if yy > 0.0 { (sy / yy).abs() } else { 1.0 };
-                        lambda = lambda.clamp(1e-6, 1e6);
-                        b_inv = scaled_identity(n, lambda);
-                        self.chol_fail_iters = 0;
-                        update_status = "reverted";
-                    }
                 } else {
                     update_status = "skipped";
                 }
@@ -10491,35 +8910,32 @@ impl BfgsCore {
                         },
                     );
                     log::info!(
-                        "[BFGS] Converged by small step/flat f: iters={}, f={:.6e}, ||g||={:.3e}, fe={}, ge={}, Δ={:.3e}",
+                        "[BFGS] Converged by small step/flat f: iters={}, f={:.6e}, ||g||={:.3e}, fe={}, ge={}",
                         sol.iterations,
                         sol.final_value,
                         sol.final_gradient_norm
                             .expect("gradient-based solution must report gradient norm"),
                         sol.func_evals,
-                        sol.grad_evals,
-                        self.trust_radius
+                        sol.grad_evals
                     );
                     return Ok(sol);
                 }
 
                 // Optional stall/flat exit (relative stationarity)
                 if let StallPolicy::On { window } = self.stall_policy {
-                    let g_inf = g_proj_k.iter().fold(0.0, |acc, &v| f64::max(acc, v.abs()));
-                    let x_inf = x_k.iter().fold(0.0, |acc, &v| f64::max(acc, v.abs()));
+                    let g_inf = g_proj_next.iter().fold(0.0, |acc, &v| f64::max(acc, v.abs()));
+                    let x_inf = x_next.iter().fold(0.0, |acc, &v| f64::max(acc, v.abs()));
                     let rel_g_ok = g_inf <= effective_tol * (1.0 + x_inf);
-                    let rel_f_ok =
-                        (f_k - f_last_accepted).abs() <= self.value_gap_band(f_last_accepted, f_k);
-                    if rel_g_ok && rel_f_ok {
+                    if rel_g_ok && f_ok {
                         self.stall_noimprove_streak += 1;
                     } else {
                         self.stall_noimprove_streak = 0;
                     }
                     if self.stall_noimprove_streak >= window {
                         let sol = Solution::gradient_based(
-                            x_k.clone(),
-                            f_k,
-                            g_k.clone(),
+                            x_next,
+                            f_next,
+                            g_next,
                             g_inf,
                             None,
                             k + 1,
@@ -10563,8 +8979,7 @@ impl BfgsCore {
                         actual_decrease: f_k - f_next,
                         trust_radius: None,
                         regularization: None,
-                        // A rescue step replaces the direction, so no `α` describes it.
-                        line_search_step: s_override.is_none().then_some(alpha_k),
+                        line_search_step: Some(alpha_k),
                     });
                 }
                 x_k = x_next;
@@ -10572,36 +8987,27 @@ impl BfgsCore {
                 g_k = g_next;
                 g_proj_k = g_proj_next;
                 active_mask = active_after;
-                // The iterate has moved: line-search probes taken at the old
-                // iterate cannot recur, so drop the value-probe memo (no-op
-                // when the memo is disabled).
-                oracle.clear_probe_memo();
-                // Update GLL window and global best
-                self.gll.push(f_k);
-                f_last_accepted = f_k;
-                let maybe_f = self.global_best.as_ref().map(|b| b.f);
-                match maybe_f {
-                    Some(bf) => {
-                        if f_k < bf - self.value_gap_band(bf, f_k) {
-                            self.global_best = Some(ProbeBest {
-                                f: f_k,
-                                x: x_k.clone(),
-                                g: g_k.clone(),
-                            });
-                        }
-                    }
-                    None => {
-                        self.global_best = Some(ProbeBest::new(&x_k, f_k, &g_k));
-                    }
-                }
-
-                // Nonmonotone stickiness countdown
-                // We return to StrongWolfe only after a run of clean backtracking
-                // successes (handled above via `bt_clean_successes`).
             }
 
-            // The loop finished. Construct a solution from the final state.
+            // The budget is used up. The last step may have reached the tolerance all the same.
             let final_g_norm = g_proj_k.dot(&g_proj_k).sqrt();
+            if final_g_norm < effective_tol {
+                return Ok(Solution::gradient_based(
+                    x_k,
+                    f_k,
+                    g_k,
+                    final_g_norm,
+                    None,
+                    self.max_iterations,
+                    func_evals,
+                    grad_evals,
+                    0,
+                    TerminationReason::GradientTolerance {
+                        grad_norm: final_g_norm,
+                        threshold: effective_tol,
+                    },
+                ));
+            }
             let last_solution = Box::new(Solution::gradient_based(
                 x_k,
                 f_k,
@@ -10619,15 +9025,14 @@ impl BfgsCore {
                 },
             ));
             log::warn!(
-                "[BFGS] Max iterations reached: iters={}, f={:.6e}, ||g||={:.3e}, fe={}, ge={}, Δ={:.3e}",
+                "[BFGS] Max iterations reached: iters={}, f={:.6e}, ||g||={:.3e}, fe={}, ge={}",
                 self.max_iterations,
                 last_solution.final_value,
                 last_solution
                     .final_gradient_norm
                     .expect("gradient-based solution must report gradient norm"),
                 last_solution.func_evals,
-                last_solution.grad_evals,
-                self.trust_radius
+                last_solution.grad_evals
             );
             Err(BfgsError::MaxIterationsReached { last_solution })
         })();
@@ -10793,28 +9198,7 @@ where
         self
     }
 
-    /// Enable an exact-point memo for line-search value probes.
-    ///
-    /// BFGS can re-query the identical rejected trial point when it
-    /// switches Wolfe strategies (StrongWolfe → backtracking → back), and
-    /// when each `eval_cost` is a full expensive solve that duplication is
-    /// pure waste. This installs a bounded (capacity 256), bitwise-keyed
-    /// cache of `eval_cost` results in the solver's `FirstOrderCache`:
-    /// an exact bit-for-bit repeat of a point already probed at the
-    /// current iterate is served from the memo instead of re-run. The
-    /// match is exact (`f64::to_bits`) because a merely-nearby point is a
-    /// different objective value and would invalidate Wolfe/Armijo
-    /// decisions; the objective is assumed deterministic. The memo is
-    /// cleared on every accepted step (the iterate moves, so old probes
-    /// cannot recur) and evicts oldest-first at capacity.
-    ///
-    /// Opt-in so cheap objectives pay no bookkeeping.
-    pub fn with_value_probe_memo(mut self) -> Self {
-        self.core.value_probe_memo_capacity = Some(VALUE_PROBE_MEMO_DEFAULT_CAPACITY);
-        self
-    }
-
-    /// Executes the BFGS algorithm with the adaptive hybrid line search.
+    /// Executes the BFGS algorithm.
     /// Requires `&mut self` to support stateful `FnMut` objectives.
     pub fn run(&mut self) -> Result<Solution, BfgsError> {
         self.core.run(&mut self.obj_fn, None)
@@ -10845,11 +9229,6 @@ where
     pub fn run_report(&mut self) -> OptimizationReport {
         let outcome = self.core.run(&mut self.obj_fn, None);
         outcome_into_report(&self.core.x0, outcome)
-    }
-
-    #[cfg(test)]
-    fn next_rand_sym(&mut self) -> f64 {
-        self.core.next_rand_sym()
     }
 }
 
@@ -12755,10 +11134,52 @@ where
     }
 }
 
-/// A line search algorithm that finds a step size satisfying the Strong Wolfe conditions.
+impl BfgsCore {
+    /// `None` where the objective refused the point, an error where it failed for good.
+    fn unless_refused<T>(
+        &mut self,
+        evaluation: Result<T, ObjectiveEvalError>,
+        func_evals: usize,
+        grad_evals: usize,
+    ) -> Result<Option<T>, LineSearchError> {
+        match evaluation {
+            Ok(value) => Ok(Some(value)),
+            Err(err) if err.is_recoverable() => {
+                self.trial_refused = true;
+                Ok(None)
+            }
+            Err(err) => Err(LineSearchError::ObjectiveFailed {
+                message: err.into_message(),
+                func_evals,
+                grad_evals,
+            }),
+        }
+    }
+}
+
+/// Ends a search that found no point with a small enough slope. Its lowest trial is still a good
+/// step. Without one the search has failed.
+fn end_search(lowest: Option<LowestTrial>, failure: LineSearchError) -> LsResult {
+    let (func_evals, grad_evals) = failure.eval_counts();
+    match lowest {
+        Some(trial) => Ok((
+            trial.alpha,
+            trial.f,
+            trial.g,
+            func_evals,
+            grad_evals,
+            AcceptKind::Armijo,
+        )),
+        None => Err(failure),
+    }
+}
+
+/// A step that meets the strong Wolfe conditions: Algorithm 3.5 of Nocedal and Wright.
 ///
-/// Bracketing + zoom with safeguards and efficient state-passing to avoid re-computation.
-#[allow(clippy::too_many_arguments)]
+/// The step doubles until a trial brackets such a point, and `zoom` narrows the bracket. A trial
+/// that the objective refuses bounds the step: before the first good trial the step halves, and
+/// after one the search ends there. A search without a Wolfe point returns the lowest trial that
+/// decreases the function enough, and it fails only where there is none.
 fn line_search<ObjFn>(
     core: &mut BfgsCore,
     obj_fn: &mut ObjFn,
@@ -12767,574 +11188,117 @@ fn line_search<ObjFn>(
     d_k: &Array1<f64>,
     f_k: f64,
     g_k: &Array1<f64>,
-    c1: f64,
-    c2: f64,
 ) -> LsResult
 where
     ObjFn: FirstOrderObjective,
 {
-    let mut alpha_i: f64 = 1.0; // Start with a unit step.
-    let mut alpha_prev = 0.0;
-
-    let mut f_prev = f_k;
-    let g_proj_k = core.projected_gradient(x_k, g_k);
-    let g_k_dot_d = g_proj_k.dot(d_k); // Initial derivative along the search direction.
-    if g_k_dot_d >= -core.gradient_band.directional(&g_proj_k, d_k) {
-        log::warn!(
-            "[BFGS Wolfe] Non-descent direction detected (gᵀd = {:.2e} >= 0).",
-            g_k_dot_d
-        );
-    }
-    let mut g_prev_dot_d = g_k_dot_d;
-
-    let max_attempts = WOLFE_MAX_ATTEMPTS;
-    let mut func_evals = 0;
-    let mut grad_evals = 0;
-    let mut best = ProbeBest::new(x_k, f_k, g_k);
-    for _ in 0..max_attempts {
-        let (x_new, s, _) = core.project_with_step(x_k, d_k, alpha_i);
-        let step_ok = !core.projected_step_small(x_k, &s);
-        if !step_ok {
-            return Err(LineSearchError::StepSizeTooSmall {
-                func_evals,
-                grad_evals,
-            });
-        }
-        let mut f_i = match bfgs_eval_cost(oracle, obj_fn, &x_new, &mut func_evals) {
-            Ok(f) => f,
-            Err(err) if err.is_recoverable() => f64::NAN,
-            Err(err) => {
-                let message = err.into_message();
-                return Err(LineSearchError::ObjectiveFailed {
-                    message,
-                    func_evals,
-                    grad_evals,
-                });
-            }
-        };
-
-        // Handle any non-finite value early
-        if !f_i.is_finite() {
-            core.nonfinite_seen = true;
-            if alpha_prev == 0.0 {
-                alpha_i *= 0.5;
-            } else {
-                alpha_i = 0.5 * (alpha_prev + alpha_i);
-            }
-            if alpha_i <= 1e-18 {
-                if let Some((a, f, g, kind)) = probe_alphas(
-                    core,
-                    obj_fn,
-                    oracle,
-                    x_k,
-                    d_k,
-                    f_k,
-                    g_k,
-                    0.0,
-                    alpha_i.max(f64::EPSILON),
-                    core.gradient_band,
-                    core.grad_drop_factor,
-                    &mut func_evals,
-                    &mut grad_evals,
-                ) {
-                    return Ok((a, f, g, func_evals, grad_evals, kind));
-                }
-                return Err(LineSearchError::StepSizeTooSmall {
-                    func_evals,
-                    grad_evals,
-                });
-            }
-            // Back-off attempts when stuck in non-finite region
-            if func_evals >= 3 {
-                return Err(LineSearchError::MaxAttempts {
-                    attempts: max_attempts,
-                    func_evals,
-                    grad_evals,
-                });
-            }
-            continue;
-        }
-
-        // Classic Armijo + previous worsening for bracketing (Strong-Wolfe)
-        let gkTs = g_proj_k.dot(&s);
-        let armijo_strict = f_i > f_k + c1 * gkTs + core.value_gap_band(f_k, f_i);
-        let prev_worse = func_evals > 1 && f_i >= f_prev - core.value_gap_band(f_prev, f_i);
-        if armijo_strict || prev_worse {
-            let r = zoom(
-                core,
-                obj_fn,
-                oracle,
-                x_k,
-                d_k,
-                f_k,
-                g_k,
-                &g_proj_k,
-                g_k_dot_d,
-                c1,
-                c2,
-                alpha_prev,
-                alpha_i,
-                f_prev,
-                f_i,
-                g_prev_dot_d,
-                f64::NAN,
-                func_evals,
-                grad_evals,
-            );
-            if r.is_err() {
-                core.keep_lowest(best);
-            }
-            return r;
-        }
-
-        let (f_full, g_i) =
-            match bfgs_eval_cost_grad(oracle, obj_fn, &x_new, &mut func_evals, &mut grad_evals) {
-                Ok(sample) => sample,
-                Err(err) if err.is_recoverable() => {
-                    core.nonfinite_seen = true;
-                    if alpha_prev == 0.0 {
-                        alpha_i *= 0.5;
-                    } else {
-                        alpha_i = 0.5 * (alpha_prev + alpha_i);
-                    }
-                    if alpha_i <= 1e-18 {
-                        return Err(LineSearchError::StepSizeTooSmall {
-                            func_evals,
-                            grad_evals,
-                        });
-                    }
-                    continue;
-                }
-                Err(err) => {
-                    let message = err.into_message();
-                    return Err(LineSearchError::ObjectiveFailed {
-                        message,
-                        func_evals,
-                        grad_evals,
-                    });
-                }
-            };
-        f_i = f_full;
-        if !f_i.is_finite() || g_i.iter().any(|v| !v.is_finite()) {
-            core.nonfinite_seen = true;
-            if alpha_prev == 0.0 {
-                alpha_i *= 0.5;
-            } else {
-                alpha_i = 0.5 * (alpha_prev + alpha_i);
-            }
-            if alpha_i <= 1e-18 {
-                return Err(LineSearchError::StepSizeTooSmall {
-                    func_evals,
-                    grad_evals,
-                });
-            }
-            continue;
-        }
-        best.consider(&x_new, f_i, &g_i);
-
-        let armijo_strict = f_i > f_k + c1 * gkTs + core.value_gap_band(f_k, f_i);
-        let prev_worse = func_evals > 1 && f_i >= f_prev - core.value_gap_band(f_prev, f_i);
-        if armijo_strict || prev_worse {
-            let g_proj_i = core.projected_gradient(&x_new, &g_i);
-            let g_i_dot_d = directional_derivative(&g_proj_i, &s, alpha_i, d_k);
-            let r = zoom(
-                core,
-                obj_fn,
-                oracle,
-                x_k,
-                d_k,
-                f_k,
-                g_k,
-                &g_proj_k,
-                g_k_dot_d,
-                c1,
-                c2,
-                alpha_prev,
-                alpha_i,
-                f_prev,
-                f_i,
-                g_prev_dot_d,
-                g_i_dot_d,
-                func_evals,
-                grad_evals,
-            );
-            if r.is_err() {
-                core.keep_lowest(best);
-            }
-            return r;
-        }
-
-        let g_proj_i = core.projected_gradient(&x_new, &g_i);
-        let g_i_dot_d = directional_derivative(&g_proj_i, &s, alpha_i, d_k);
-        let g_k_dot_eff = directional_derivative(&g_proj_k, &s, alpha_i, d_k);
-        let gi_norm = g_proj_i.dot(&g_proj_i).sqrt();
-        let gk_norm = g_proj_k.dot(&g_proj_k).sqrt();
-        let drop_factor = core.grad_drop_factor;
-        let fmax = if core.gll.is_empty() {
-            f_k
-        } else {
-            core.gll.fmax()
-        };
-        let epsG = core.gradient_band.directional(&g_proj_k, d_k);
-        if let Some(kind) = classify_line_search_accept(
-            core,
-            step_ok,
-            f_k,
-            fmax,
-            f_i,
-            gkTs,
-            g_i_dot_d,
-            g_k_dot_eff,
-            gi_norm,
-            gk_norm,
-            drop_factor,
-            core.value_gap_band(f_k, f_i),
-            epsG,
-            c2,
-        ) {
-            if matches!(kind, AcceptKind::StrongWolfe) {
-                let delta_now = core.trust_radius;
-                core.trust_radius = (delta_now * 1.25).min(1e6);
-            }
-            return Ok((alpha_i, f_i, g_i, func_evals, grad_evals, kind));
-        }
-
-        if g_i_dot_d >= -core.gradient_band.directional(&g_proj_k, d_k) {
-            // The minimum is bracketed between alpha_i and alpha_prev.
-            // The current point is the best (low) endpoint.
-            let r = zoom(
-                core,
-                obj_fn,
-                oracle,
-                x_k,
-                d_k,
-                f_k,
-                g_k,
-                &g_proj_k,
-                g_k_dot_d,
-                c1,
-                c2,
-                alpha_i,
-                alpha_prev,
-                f_i,
-                f_prev,
-                g_i_dot_d,
-                g_prev_dot_d,
-                func_evals,
-                grad_evals,
-            );
-            if r.is_err() {
-                core.keep_lowest(best);
-            }
-            return r;
-        }
-
-        // The step is too short, expand the search interval and cache current state.
-        alpha_prev = alpha_i;
-        f_prev = f_i;
-        g_prev_dot_d = g_i_dot_d;
-        // Expand alpha but respect alpha_max domain
-        alpha_i *= 2.0;
-    }
-
-    core.keep_lowest(best);
-    // Probing grid before declaring failure
-    if alpha_i > 0.0
-        && let Some((a, f, g, kind)) = probe_alphas(
-            core,
-            obj_fn,
-            oracle,
-            x_k,
-            d_k,
-            f_k,
-            g_k,
-            0.0,
-            alpha_i,
-            core.gradient_band,
-            core.grad_drop_factor,
-            &mut func_evals,
-            &mut grad_evals,
-        )
-    {
-        return Ok((a, f, g, func_evals, grad_evals, kind));
-    }
-    Err(LineSearchError::MaxAttempts {
-        attempts: max_attempts,
-        func_evals,
-        grad_evals,
-    })
-}
-
-/// A backtracking line search that shrinks trial steps until a Wolfe-safe acceptance fires.
-fn bfgs_backtracking_line_search<ObjFn>(
-    core: &mut BfgsCore,
-    obj_fn: &mut ObjFn,
-    oracle: &mut FirstOrderCache,
-    x_k: &Array1<f64>,
-    d_k: &Array1<f64>,
-    f_k: f64,
-    g_k: &Array1<f64>,
-) -> LsResult
-where
-    ObjFn: FirstOrderObjective,
-{
-    let mut alpha: f64 = 1.0;
-    let mut rho = 0.5;
-    let max_attempts = BACKTRACKING_MAX_ATTEMPTS;
-
     let g_proj_k = core.projected_gradient(x_k, g_k);
     let g_k_dot_d = g_proj_k.dot(d_k);
-    // A backtracking search is only valid on a descent direction.
-    if g_k_dot_d >= -core.gradient_band.directional(&g_proj_k, d_k) {
-        log::warn!(
-            "[BFGS Backtracking] Search started with a non-descent direction (gᵀd = {:.2e} > 0). This step will likely fail.",
-            g_k_dot_d
-        );
+    let slope_band = core.gradient_band.directional(&g_proj_k, d_k);
+    if g_k_dot_d >= -slope_band {
+        log::warn!("[BFGS] Line search along a direction that doesn't descend: gᵀd = {g_k_dot_d:.2e}.");
     }
 
     let mut func_evals = 0;
     let mut grad_evals = 0;
-    let mut best = ProbeBest::new(x_k, f_k, g_k);
-    let mut no_change_count = 0usize;
-    let mut expanded_once = false;
-    let dnorm = d_k.dot(d_k).sqrt();
-    for _ in 0..max_attempts {
+    let mut alpha = 1.0;
+    core.trial_refused = false;
+    let mut lowest: Option<LowestTrial> = None;
+    // The longest step so far. The function still falls there.
+    let mut previous = BracketEnd {
+        alpha: 0.0,
+        f: f_k,
+        slope: g_k_dot_d,
+    };
+    for _ in 0..WOLFE_MAX_ATTEMPTS {
         let (x_new, s, _) = core.project_with_step(x_k, d_k, alpha);
-        let step_ok = !core.projected_step_small(x_k, &s);
-        if !step_ok {
-            return Err(LineSearchError::StepSizeTooSmall {
-                func_evals,
-                grad_evals,
-            });
-        }
-        let mut f_new = match bfgs_eval_cost(oracle, obj_fn, &x_new, &mut func_evals) {
-            Ok(f) => f,
-            Err(err) if err.is_recoverable() => f64::NAN,
-            Err(err) => {
-                let message = err.into_message();
-                return Err(LineSearchError::ObjectiveFailed {
-                    message,
+        if core.projected_step_small(x_k, &s) {
+            return end_search(
+                lowest,
+                LineSearchError::StepSizeTooSmall {
                     func_evals,
                     grad_evals,
-                });
-            }
+                },
+            );
+        }
+        let gk_ts = g_proj_k.dot(&s);
+        let too_high = |core: &BfgsCore, f: f64| {
+            !core.accept_armijo(f_k, gk_ts, f)
+                || (previous.alpha > 0.0 && f >= previous.f - core.value_gap_band(previous.f, f))
         };
 
-        // If evaluation is non-finite, shrink alpha and continue (salvage best-so-far)
-        if !f_new.is_finite() {
-            core.nonfinite_seen = true;
-            alpha *= rho;
-            if alpha < 1e-16 {
-                return Err(LineSearchError::StepSizeTooSmall {
-                    func_evals,
-                    grad_evals,
-                });
-            }
-            if func_evals >= 3 {
-                return Err(LineSearchError::MaxAttempts {
-                    attempts: max_attempts,
-                    func_evals,
-                    grad_evals,
-                });
-            }
-            continue;
-        }
-
-        let gkTs = g_proj_k.dot(&s);
-        let fmax = if core.gll.is_empty() {
-            f_k
-        } else {
-            core.gll.fmax()
-        };
-        let armijo_accept = core.accept_armijo(f_k, gkTs, f_new);
-        let gll_accept = core.accept_gll_nonmonotone(fmax, gkTs, f_new);
-        let candidate_for_gradient = armijo_accept
-            || gll_accept
-            || (core.relaxed_acceptors_enabled() && f_new <= f_k + core.value_gap_band(f_k, f_new));
-        let mut g_new_opt = None;
-        if candidate_for_gradient {
-            let (f_full, g_new) =
-                match bfgs_eval_cost_grad(oracle, obj_fn, &x_new, &mut func_evals, &mut grad_evals)
-                {
-                    Ok(sample) => sample,
-                    Err(err) if err.is_recoverable() => {
-                        core.nonfinite_seen = true;
-                        alpha *= rho;
-                        if alpha < 1e-16 {
-                            return Err(LineSearchError::StepSizeTooSmall {
-                                func_evals,
-                                grad_evals,
-                            });
-                        }
-                        continue;
-                    }
-                    Err(err) => {
-                        let message = err.into_message();
-                        return Err(LineSearchError::ObjectiveFailed {
-                            message,
-                            func_evals,
-                            grad_evals,
-                        });
-                    }
-                };
-            f_new = f_full;
-            if !f_new.is_finite() || g_new.iter().any(|v| !v.is_finite()) {
-                core.nonfinite_seen = true;
-                alpha *= rho;
-                if alpha < 1e-16 {
-                    return Err(LineSearchError::StepSizeTooSmall {
-                        func_evals,
-                        grad_evals,
-                    });
-                }
-                continue;
-            }
-            best.consider(&x_new, f_new, &g_new);
-            g_new_opt = Some(g_new);
-        }
-
-        let Some(g_new) = g_new_opt else {
-            if (f_new - f_k).abs() <= core.value_gap_band(f_k, f_new) {
-                no_change_count += 1;
-            } else {
-                no_change_count = 0;
-                expanded_once = false;
-            }
-            if no_change_count >= 3 {
-                rho = 0.8;
-            }
-            if no_change_count >= 2 && !expanded_once {
-                alpha /= rho;
-                expanded_once = true;
-            } else {
-                alpha *= rho;
-            }
-            if core.jiggle_enabled() && no_change_count >= 2 {
-                let jiggle = 1.0 + core.jiggle_scale() * core.next_rand_sym();
-                alpha = (alpha * jiggle).max(f64::EPSILON);
-            }
-            let tol_x = core.step_tolerance(x_k);
-            if (alpha * dnorm) <= tol_x {
-                return Err(LineSearchError::StepSizeTooSmall {
-                    func_evals,
-                    grad_evals,
-                });
-            }
-            continue;
-        };
-
-        // Gradient reduction acceptance
-        let g_proj_new = core.projected_gradient(&x_new, &g_new);
-        let gk_dot_eff = directional_derivative(&g_proj_k, &s, alpha, d_k);
-        let gnew_norm = g_proj_new.dot(&g_proj_new).sqrt();
-        let gk_norm = g_proj_k.dot(&g_proj_k).sqrt();
-        let drop_factor = core.grad_drop_factor;
-        let g_new_dot_d = directional_derivative(&g_proj_new, &s, alpha, d_k);
-        let epsG = core.gradient_band.directional(&g_proj_k, d_k);
-        if let Some(kind) = classify_line_search_accept(
-            core,
-            step_ok,
-            f_k,
-            fmax,
-            f_new,
-            gkTs,
-            g_new_dot_d,
-            gk_dot_eff,
-            gnew_norm,
-            gk_norm,
-            drop_factor,
-            core.value_gap_band(f_k, f_new),
-            epsG,
-            core.c2_adapt,
-        ) {
-            return Ok((alpha, f_new, g_new, func_evals, grad_evals, kind));
-        }
-        // This is the recovery search, not a second Strong-Wolfe search.
-        // classify_line_search_accept above preserves the stronger verdict
-        // whenever curvature happens to hold. Otherwise classical monotone
-        // Armijo sufficient decrease is authoritative: shrinking an already
-        // decreasing step merely walks back toward the worse incumbent and,
-        // on expensive objectives, can spend the entire evaluation budget
-        // without adding information. The inverse update is Powell-damped, so
-        // accepting this globalization condition cannot make its metric
-        // indefinite.
-        if core.accept_armijo(f_k, gkTs, f_new) {
-            return Ok((
-                alpha,
-                f_new,
-                g_new,
-                func_evals,
-                grad_evals,
-                AcceptKind::Armijo,
-            ));
-        }
-
-        if (f_new - f_k).abs() <= core.value_gap_band(f_k, f_new) {
-            no_change_count += 1;
-        } else {
-            no_change_count = 0;
-            expanded_once = false;
-        }
-        if no_change_count >= 3 {
-            rho = 0.8;
-        }
-        if no_change_count >= 2 && !expanded_once {
-            // one-time expansion to hop flat plateau
-            alpha /= rho; // slight expand
-            expanded_once = true;
-        } else {
-            alpha *= rho;
-        }
-        // Stochastic jiggling to avoid hitting identical thresholds repeatedly
-        if core.jiggle_enabled() && no_change_count >= 2 {
-            let jiggle = 1.0 + core.jiggle_scale() * core.next_rand_sym();
-            alpha = (alpha * jiggle).max(f64::EPSILON);
-        }
-        // Relative step-size stop: ||alpha d|| <= tol_x
-        let tol_x = core.step_tolerance(x_k);
-        if (alpha * dnorm) <= tol_x {
-            return Err(LineSearchError::StepSizeTooSmall {
-                func_evals,
-                grad_evals,
-            });
-        }
-    }
-
-    // Probing grid before declaring failure
-    if alpha > 0.0
-        && let Some((a, f, g, kind)) = probe_alphas(
-            core,
-            obj_fn,
-            oracle,
-            x_k,
-            d_k,
-            f_k,
-            g_k,
-            0.0,
+        let value = bfgs_eval_cost(oracle, obj_fn, &x_new, &mut func_evals);
+        let mut trial = core.unless_refused(value, func_evals, grad_evals)?.map(|f| BracketEnd {
             alpha,
-            core.gradient_band,
-            core.grad_drop_factor,
-            &mut func_evals,
-            &mut grad_evals,
-        )
-    {
-        return Ok((a, f, g, func_evals, grad_evals, kind));
-    }
+            f,
+            slope: f64::NAN,
+        });
+        let mut gradient = None;
+        if trial.is_some_and(|trial| !too_high(core, trial.f)) {
+            let sample =
+                bfgs_eval_cost_grad(oracle, obj_fn, &x_new, &mut func_evals, &mut grad_evals);
+            trial = core.unless_refused(sample, func_evals, grad_evals)?.map(|(f, g)| {
+                let g_proj = core.projected_gradient(&x_new, &g);
+                gradient = Some(g);
+                BracketEnd {
+                    alpha,
+                    f,
+                    slope: directional_derivative(&g_proj, &s, alpha, d_k),
+                }
+            });
+        }
+        let Some(trial) = trial else {
+            if previous.alpha > 0.0 {
+                break;
+            }
+            alpha *= 0.5;
+            continue;
+        };
+        let (Some(g), false) = (gradient, too_high(core, trial.f)) else {
+            return zoom(
+                core, obj_fn, oracle, x_k, d_k, f_k, &g_proj_k, previous, trial, lowest,
+                func_evals, grad_evals,
+            );
+        };
 
-    // Stash best seen during backtracking
-    core.keep_lowest(best);
-    Err(LineSearchError::MaxAttempts {
-        attempts: max_attempts,
-        func_evals,
-        grad_evals,
-    })
+        if trial.slope.abs() <= core.c2 * (gk_ts / alpha).abs() {
+            return Ok((alpha, trial.f, g, func_evals, grad_evals, AcceptKind::StrongWolfe));
+        }
+        if trial.f < f_k - core.value_gap_band(f_k, trial.f) {
+            lowest = Some(LowestTrial {
+                alpha,
+                f: trial.f,
+                g,
+            });
+        }
+        if trial.slope >= -slope_band {
+            return zoom(
+                core, obj_fn, oracle, x_k, d_k, f_k, &g_proj_k, trial, previous, lowest,
+                func_evals, grad_evals,
+            );
+        }
+        if core.trial_refused {
+            break;
+        }
+        previous = trial;
+        alpha *= 2.0;
+    }
+    end_search(
+        lowest,
+        LineSearchError::MaxAttempts {
+            attempts: WOLFE_MAX_ATTEMPTS,
+            func_evals,
+            grad_evals,
+        },
+    )
 }
 
-/// Helper "zoom" function using cubic interpolation.
+/// Narrows a bracket to a step that meets the strong Wolfe conditions: Algorithm 3.6 of Nocedal
+/// and Wright.
 ///
-/// This function is called when a bracketing interval [alpha_lo, alpha_hi] that contains
-/// a point satisfying the Strong Wolfe conditions is known. It iteratively refines this
-/// interval until a suitable step size is found.
+/// `lo` meets the sufficient decrease, is the lower of the two ends, and the function falls from
+/// it towards `hi`. Either end may be the nearer one. A trial that the objective refuses can only
+/// become `hi`.
 #[allow(clippy::too_many_arguments)]
 fn zoom<ObjFn>(
     core: &mut BfgsCore,
@@ -13343,565 +11307,115 @@ fn zoom<ObjFn>(
     x_k: &Array1<f64>,
     d_k: &Array1<f64>,
     f_k: f64,
-    g_k: &Array1<f64>,
     g_proj_k: &Array1<f64>,
-    _g_k_dot_d: f64,
-    c1: f64,
-    c2: f64,
-    mut alpha_lo: f64,
-    mut alpha_hi: f64,
-    mut f_lo: f64,
-    mut f_hi: f64,
-    mut g_lo_dot_d: f64,
-    mut g_hi_dot_d: f64,
+    mut lo: BracketEnd,
+    mut hi: BracketEnd,
+    mut lowest: Option<LowestTrial>,
     mut func_evals: usize,
     mut grad_evals: usize,
 ) -> LsResult
 where
     ObjFn: FirstOrderObjective,
 {
-    let max_zoom_attempts = 15;
-    let min_alpha_step = 1e-12; // Prevents division by zero or degenerate steps.
-    let mut best = ProbeBest::new(x_k, f_k, g_k);
-    let mut lo_deriv_known = g_lo_dot_d.is_finite();
-    let mut hi_deriv_known = g_hi_dot_d.is_finite();
-    for _ in 0..max_zoom_attempts {
-        let kink_lo = if alpha_lo > 0.0 {
-            let (_, _, kink) = core.project_with_step(x_k, d_k, alpha_lo);
-            kink
-        } else {
-            false
-        };
-        let kink_hi = if alpha_hi > 0.0 {
-            let (_, _, kink) = core.project_with_step(x_k, d_k, alpha_hi);
-            kink
-        } else {
-            false
-        };
-        // Projection makes φ(α) continuous and piecewise smooth.  A projected
-        // endpoint invalidates derivative-based interpolation, not the bracket.
-        let bracket_has_kink = kink_lo || kink_hi;
-        let tiny_bracket = (alpha_hi - alpha_lo).abs() <= 1e-12;
-        let flat_f = (f_hi - f_lo).abs() <= core.value_gap_band(f_hi, f_lo);
-        let similar_slope = lo_deriv_known
-            && hi_deriv_known
-            && (g_hi_dot_d.abs() - g_lo_dot_d.abs()).abs()
-                <= core.curv_slack_scale * core.gradient_band.directional(g_proj_k, d_k);
-        // Endpoint rescue is useful only once the bracket itself is tiny.
-        // Re-evaluating a known endpoint of a flat bracket cannot refine it.
-        if tiny_bracket {
-            let (mut alpha_j, choose_lo) = match (lo_deriv_known, hi_deriv_known) {
-                (true, true) => {
-                    if g_lo_dot_d.abs() <= g_hi_dot_d.abs() {
-                        (alpha_lo, true)
-                    } else {
-                        (alpha_hi, false)
-                    }
-                }
-                (true, false) => (alpha_lo, true),
-                (false, true) => (alpha_hi, false),
-                (false, false) => ((alpha_lo + alpha_hi) / 2.0, false),
-            };
-            // Avoid zero step; prefer the nonzero endpoint, otherwise midpoint
-            if alpha_j <= f64::EPSILON {
-                alpha_j = if choose_lo { alpha_hi } else { alpha_lo };
-            }
-            if alpha_j <= f64::EPSILON {
-                alpha_j = 0.5 * (alpha_lo + alpha_hi);
-            }
-            let (x_j, s_j, _) = core.project_with_step(x_k, d_k, alpha_j);
-            let step_ok = !core.projected_step_small(x_k, &s_j);
-            if !step_ok {
-                return Err(LineSearchError::StepSizeTooSmall {
-                    func_evals,
-                    grad_evals,
-                });
-            }
-            let (f_j, g_j) =
-                match bfgs_eval_cost_grad(oracle, obj_fn, &x_j, &mut func_evals, &mut grad_evals) {
-                    Ok(sample) => sample,
-                    Err(err) if err.is_recoverable() => (f64::NAN, Array1::zeros(x_j.len())),
-                    Err(err) => {
-                        let message = err.into_message();
-                        return Err(LineSearchError::ObjectiveFailed {
-                            message,
-                            func_evals,
-                            grad_evals,
-                        });
-                    }
-                };
-            if !f_j.is_finite() || g_j.iter().any(|&v| !v.is_finite()) {
-                core.nonfinite_seen = true;
-                if choose_lo {
-                    alpha_lo = 0.5 * (alpha_lo + alpha_hi);
-                    lo_deriv_known = false;
-                } else {
-                    alpha_hi = 0.5 * (alpha_lo + alpha_hi);
-                    hi_deriv_known = false;
-                }
-                continue;
-            }
-            // Acceptance guard shared with the main search/probing paths.
-            let g_proj_j = core.projected_gradient(&x_j, &g_j);
-            let gkTs = g_proj_k.dot(&s_j);
-            let gk_dot_d_eff = directional_derivative(g_proj_k, &s_j, alpha_j, d_k);
-            let g_j_dot_d = directional_derivative(&g_proj_j, &s_j, alpha_j, d_k);
-            let epsG = core.gradient_band.directional(g_proj_k, d_k);
-            let gj_norm = g_proj_j.iter().map(|v| v * v).sum::<f64>().sqrt();
-            let gk_norm = g_proj_k.iter().map(|v| v * v).sum::<f64>().sqrt();
-            let drop_factor = core.grad_drop_factor;
-            let fmax = if core.gll.is_empty() {
-                f_k
-            } else {
-                core.gll.fmax()
-            };
-            if let Some(kind) = classify_line_search_accept(
-                core,
-                step_ok,
-                f_k,
-                fmax,
-                f_j,
-                gkTs,
-                g_j_dot_d,
-                gk_dot_d_eff,
-                gj_norm,
-                gk_norm,
-                drop_factor,
-                core.value_gap_band(f_k, f_j),
-                epsG,
-                c2,
-            ) {
-                return Ok((alpha_j, f_j, g_j, func_evals, grad_evals, kind));
-            } else {
-                // tighten bracket and continue
-                let mid = 0.5 * (alpha_lo + alpha_hi);
-                if alpha_j > mid {
-                    alpha_hi = alpha_j;
-                    f_hi = f_j;
-                    g_hi_dot_d = g_j_dot_d;
-                    hi_deriv_known = true;
-                } else {
-                    alpha_lo = alpha_j;
-                    f_lo = f_j;
-                    g_lo_dot_d = g_j_dot_d;
-                    lo_deriv_known = true;
-                }
-                continue;
-            }
-        }
-        if flat_f && similar_slope {
-            let alpha_mid = 0.5 * (alpha_lo + alpha_hi);
-            let (x_mid, s_mid, _) = core.project_with_step(x_k, d_k, alpha_mid);
-            let step_ok = !core.projected_step_small(x_k, &s_mid);
-            if !step_ok {
-                return Err(LineSearchError::StepSizeTooSmall {
-                    func_evals,
-                    grad_evals,
-                });
-            }
-            let (f_mid, g_mid) =
-                match bfgs_eval_cost_grad(oracle, obj_fn, &x_mid, &mut func_evals, &mut grad_evals)
-                {
-                    Ok(sample) => sample,
-                    Err(err) if err.is_recoverable() => {
-                        core.nonfinite_seen = true;
-                        let tighten_lo = g_lo_dot_d.abs() > g_hi_dot_d.abs();
-                        if tighten_lo {
-                            alpha_lo = alpha_mid;
-                            lo_deriv_known = false;
-                        } else {
-                            alpha_hi = alpha_mid;
-                            hi_deriv_known = false;
-                        }
-                        continue;
-                    }
-                    Err(err) => {
-                        let message = err.into_message();
-                        return Err(LineSearchError::ObjectiveFailed {
-                            message,
-                            func_evals,
-                            grad_evals,
-                        });
-                    }
-                };
-            if f_mid.is_finite() && g_mid.iter().all(|v| v.is_finite()) {
-                // Midpoint rescue still has to satisfy the same decrease/curvature gates.
-                let g_proj_mid = core.projected_gradient(&x_mid, &g_mid);
-                let g_mid_dot_d = directional_derivative(&g_proj_mid, &s_mid, alpha_mid, d_k);
-                let gkTs = g_proj_k.dot(&s_mid);
-                let gk_dot_d_eff = directional_derivative(g_proj_k, &s_mid, alpha_mid, d_k);
-                let epsG = core.gradient_band.directional(g_proj_k, d_k);
-                let gmid_norm = g_proj_mid.iter().map(|v| v * v).sum::<f64>().sqrt();
-                let gk_norm = g_proj_k.iter().map(|v| v * v).sum::<f64>().sqrt();
-                let drop_factor = core.grad_drop_factor;
-                let fmax = if core.gll.is_empty() {
-                    f_k
-                } else {
-                    core.gll.fmax()
-                };
-                if let Some(kind) = classify_line_search_accept(
-                    core,
-                    step_ok,
-                    f_k,
-                    fmax,
-                    f_mid,
-                    gkTs,
-                    g_mid_dot_d,
-                    gk_dot_d_eff,
-                    gmid_norm,
-                    gk_norm,
-                    drop_factor,
-                    core.value_gap_band(f_k, f_mid),
-                    epsG,
-                    c2,
-                ) {
-                    return Ok((alpha_mid, f_mid, g_mid, func_evals, grad_evals, kind));
-                }
-                let tighten_lo = g_lo_dot_d.abs() > g_hi_dot_d.abs();
-                if tighten_lo {
-                    alpha_lo = alpha_mid;
-                    f_lo = f_mid;
-                    g_lo_dot_d = g_mid_dot_d;
-                    lo_deriv_known = true;
-                } else {
-                    alpha_hi = alpha_mid;
-                    f_hi = f_mid;
-                    g_hi_dot_d = g_mid_dot_d;
-                    hi_deriv_known = true;
-                }
-                continue;
-            } else {
-                core.nonfinite_seen = true;
-                let tighten_lo = g_lo_dot_d.abs() > g_hi_dot_d.abs();
-                if tighten_lo {
-                    alpha_lo = alpha_mid;
-                    lo_deriv_known = false;
-                } else {
-                    alpha_hi = alpha_mid;
-                    hi_deriv_known = false;
-                }
-                continue;
-            }
-        }
-        // --- Use cubic interpolation to find a trial step size `alpha_j` ---
-        // If the entire bracket is in an unusable (infinite) region, fail immediately.
-        if !f_lo.is_finite() && !f_hi.is_finite() {
-            log::warn!("[BFGS Zoom] Line search bracketed an infinite region. Aborting.");
-            return Err(LineSearchError::MaxAttempts {
-                attempts: max_zoom_attempts,
-                func_evals,
-                grad_evals,
-            });
-        }
-        let alpha_j = {
-            let (alpha_lo_i, alpha_hi_i, f_lo_i, f_hi_i, g_lo_i, g_hi_i) = if alpha_lo <= alpha_hi {
-                (alpha_lo, alpha_hi, f_lo, f_hi, g_lo_dot_d, g_hi_dot_d)
-            } else {
-                (alpha_hi, alpha_lo, f_hi, f_lo, g_hi_dot_d, g_lo_dot_d)
-            };
-
-            let alpha_diff = alpha_hi_i - alpha_lo_i;
-
-            // Fallback to bisection if the interval is too small, derivatives unknown,
-            // or if function values at the interval ends are infinite, preventing unstable interpolation.
-            if bracket_has_kink
-                || alpha_diff < min_alpha_step
-                || !f_lo_i.is_finite()
-                || !f_hi_i.is_finite()
-                || !lo_deriv_known
-                || !hi_deriv_known
-            {
-                (alpha_lo + alpha_hi) / 2.0
-            } else {
-                // Cubic interpolation using endpoint function values and directional derivatives.
-                // d1 and d2 come from the cubic interpolant that matches f and directional
-                // derivatives at the bracket endpoints.
-                let d1 = g_lo_i + g_hi_i - 3.0 * (f_hi_i - f_lo_i) / alpha_diff;
-                let d2_sq = d1 * d1 - g_lo_i * g_hi_i;
-
-                if d2_sq >= 0.0 && d2_sq.is_finite() {
-                    let d2 = d2_sq.sqrt();
-                    let trial =
-                        alpha_hi_i - alpha_diff * (g_hi_i + d2 - d1) / (g_hi_i - g_lo_i + 2.0 * d2);
-
-                    // If interpolation gives a non-finite value or a point outside
-                    // the bracket, fall back to bisection.
-                    if !trial.is_finite() || trial < alpha_lo_i || trial > alpha_hi_i {
-                        (alpha_lo + alpha_hi) / 2.0
-                    } else {
-                        trial
-                    }
-                } else {
-                    (alpha_lo + alpha_hi) / 2.0
-                }
-            }
-        };
-
-        // If the trial step is not making sufficient progress, bisect instead.
-        let alpha_j = if (alpha_j - alpha_lo).abs() < min_alpha_step
-            || (alpha_j - alpha_hi).abs() < min_alpha_step
+    const MIN_WIDTH: f64 = 1e-12;
+    let slope_band = core.gradient_band.directional(g_proj_k, d_k);
+    for attempt in 0..ZOOM_MAX_ATTEMPTS {
+        // A lower point in hand isn't worth refining for ever. Without one the search goes on.
+        if (hi.alpha - lo.alpha).abs() <= MIN_WIDTH
+            || (attempt >= ZOOM_REFINEMENTS && lowest.is_some())
         {
-            (alpha_lo + alpha_hi) / 2.0
+            break;
+        }
+        // The projection onto the box bends the path. The slope at an end beyond a bend says
+        // nothing about the inside of the bracket.
+        let bent = [lo.alpha, hi.alpha]
+            .into_iter()
+            .any(|alpha| alpha > 0.0 && core.project_with_step(x_k, d_k, alpha).2);
+        let middle = 0.5 * (lo.alpha + hi.alpha);
+        let alpha = if bent {
+            middle
         } else {
-            alpha_j
+            cubic_minimum(lo, hi)
+                .filter(|alpha| (alpha - lo.alpha).abs().min((alpha - hi.alpha).abs()) >= MIN_WIDTH)
+                .unwrap_or(middle)
         };
 
-        let (x_j, s_j, _) = core.project_with_step(x_k, d_k, alpha_j);
-        let step_ok = !core.projected_step_small(x_k, &s_j);
-        if !step_ok {
-            return Err(LineSearchError::StepSizeTooSmall {
-                func_evals,
-                grad_evals,
-            });
-        }
-        let mut f_j = match bfgs_eval_cost(oracle, obj_fn, &x_j, &mut func_evals) {
-            Ok(f) => f,
-            Err(err) if err.is_recoverable() => f64::NAN,
-            Err(err) => {
-                let message = err.into_message();
-                return Err(LineSearchError::ObjectiveFailed {
-                    message,
+        let (x_j, s_j, _) = core.project_with_step(x_k, d_k, alpha);
+        if core.projected_step_small(x_k, &s_j) {
+            return end_search(
+                lowest,
+                LineSearchError::StepSizeTooSmall {
                     func_evals,
                     grad_evals,
-                });
-            }
-        };
-
-        // Handle non-finite by shrinking toward the finite end; keep derivative info intact
-        if !f_j.is_finite() {
-            core.nonfinite_seen = true;
-            // Move the bound closer to alpha_j, prefer shrinking the side that alpha_j is nearer to
-            let to_hi = (alpha_hi - alpha_j).abs() <= (alpha_j - alpha_lo).abs();
-            if to_hi {
-                alpha_hi = alpha_j;
-                f_hi = f_j;
-                hi_deriv_known = false;
-            } else {
-                alpha_lo = alpha_j;
-                f_lo = f_j;
-                lo_deriv_known = false;
-            }
-            continue;
+                },
+            );
         }
-
-        // Check if the new point `alpha_j` satisfies the sufficient decrease condition.
-        // An infinite `f_j` means the step was too large and failed the condition.
-        let fmax = if core.gll.is_empty() {
-            f_k
-        } else {
-            core.gll.fmax()
+        let gk_ts = g_proj_k.dot(&s_j);
+        let too_high = |core: &BfgsCore, f: f64| {
+            !core.accept_armijo(f_k, gk_ts, f) || f >= lo.f - core.value_gap_band(lo.f, f)
         };
-        let gkTs = g_proj_k.dot(&s_j);
-        let gk_dot_d_eff = directional_derivative(g_proj_k, &s_j, alpha_j, d_k);
-        // Each comparison is between two evaluated values, so its slack is the
-        // sum of those two values' bands (see `BfgsCore::value_gap_band`).
-        let armijo_ok = f_j <= f_k + c1 * gkTs + core.value_gap_band(f_k, f_j);
-        let armijo_gll_ok = f_j <= fmax + c1 * gkTs + core.value_gap_band(fmax, f_j);
-        if (!armijo_ok && !armijo_gll_ok) || f_j >= f_lo - core.value_gap_band(f_lo, f_j) {
-            alpha_hi = alpha_j;
-            f_hi = f_j;
-            hi_deriv_known = false;
-        } else {
-            let (f_full, g_j) =
-                match bfgs_eval_cost_grad(oracle, obj_fn, &x_j, &mut func_evals, &mut grad_evals) {
-                    Ok(sample) => sample,
-                    Err(err) if err.is_recoverable() => {
-                        core.nonfinite_seen = true;
-                        let to_hi = (alpha_hi - alpha_j).abs() <= (alpha_j - alpha_lo).abs();
-                        if to_hi {
-                            alpha_hi = alpha_j;
-                            f_hi = f64::NAN;
-                            hi_deriv_known = false;
-                        } else {
-                            alpha_lo = alpha_j;
-                            f_lo = f64::NAN;
-                            lo_deriv_known = false;
+
+        let value = bfgs_eval_cost(oracle, obj_fn, &x_j, &mut func_evals);
+        let mut trial = BracketEnd {
+            alpha,
+            f: core.unless_refused(value, func_evals, grad_evals)?.unwrap_or(f64::INFINITY),
+            slope: f64::NAN,
+        };
+        if trial.f.is_finite() && !too_high(core, trial.f) {
+            let sample = bfgs_eval_cost_grad(oracle, obj_fn, &x_j, &mut func_evals, &mut grad_evals);
+            match core.unless_refused(sample, func_evals, grad_evals)? {
+                None => trial.f = f64::INFINITY,
+                Some((f, g)) => {
+                    let g_proj = core.projected_gradient(&x_j, &g);
+                    trial.f = f;
+                    trial.slope = directional_derivative(&g_proj, &s_j, alpha, d_k);
+                    if !too_high(core, f) {
+                        if trial.slope.abs() <= core.c2 * (gk_ts / alpha).abs() {
+                            return Ok((alpha, f, g, func_evals, grad_evals, AcceptKind::StrongWolfe));
                         }
+                        if f < f_k - core.value_gap_band(f_k, f) {
+                            lowest = Some(LowestTrial { alpha, f, g });
+                        }
+                        // The trial becomes the lower end. Where the function doesn't fall from
+                        // there towards `hi`, the old lower end takes the other side.
+                        if trial.slope * (hi.alpha - lo.alpha).signum() >= -slope_band {
+                            hi = lo;
+                        }
+                        lo = trial;
                         continue;
                     }
-                    Err(err) => {
-                        let message = err.into_message();
-                        return Err(LineSearchError::ObjectiveFailed {
-                            message,
-                            func_evals,
-                            grad_evals,
-                        });
-                    }
-                };
-            f_j = f_full;
-            if !f_j.is_finite() || g_j.iter().any(|&v| !v.is_finite()) {
-                core.nonfinite_seen = true;
-                let to_hi = (alpha_hi - alpha_j).abs() <= (alpha_j - alpha_lo).abs();
-                if to_hi {
-                    alpha_hi = alpha_j;
-                    f_hi = f_j;
-                    hi_deriv_known = false;
-                } else {
-                    alpha_lo = alpha_j;
-                    f_lo = f_j;
-                    lo_deriv_known = false;
                 }
-                continue;
             }
-            best.consider(&x_j, f_j, &g_j);
-            let armijo_ok = f_j <= f_k + c1 * gkTs + core.value_gap_band(f_k, f_j);
-            let armijo_gll_ok = f_j <= fmax + c1 * gkTs + core.value_gap_band(fmax, f_j);
-            if (!armijo_ok && !armijo_gll_ok) || f_j >= f_lo - core.value_gap_band(f_lo, f_j) {
-                alpha_hi = alpha_j;
-                f_hi = f_j;
-                let g_proj_j = core.projected_gradient(&x_j, &g_j);
-                g_hi_dot_d = directional_derivative(&g_proj_j, &s_j, alpha_j, d_k);
-                hi_deriv_known = true;
-                continue;
-            }
-
-            let g_proj_j = core.projected_gradient(&x_j, &g_j);
-            let g_j_dot_d = directional_derivative(&g_proj_j, &s_j, alpha_j, d_k);
-            let gj_norm = g_proj_j.dot(&g_proj_j).sqrt();
-            let gk_norm = g_proj_k.dot(g_proj_k).sqrt();
-            let drop_factor = core.grad_drop_factor;
-            let epsG = core.gradient_band.directional(g_proj_k, d_k);
-            if let Some(kind) = classify_line_search_accept(
-                core,
-                step_ok,
-                f_k,
-                fmax,
-                f_j,
-                gkTs,
-                g_j_dot_d,
-                gk_dot_d_eff,
-                gj_norm,
-                gk_norm,
-                drop_factor,
-                core.value_gap_band(f_k, f_j),
-                epsG,
-                c2,
-            ) {
-                return Ok((alpha_j, f_j, g_j, func_evals, grad_evals, kind));
-            }
-
-            // The bracket holds a minimum as long as the function falls from its lower end
-            // towards the other one. The new point becomes the lower end. Where the function
-            // doesn't fall from there towards the other end, the old lower end replaces that
-            // one. Either end may be the nearer one: after an expansion that overshot,
-            // `alpha_hi < alpha_lo`. So the slope is read in the direction of `alpha_hi`.
-            let slope_towards_hi = g_j_dot_d * (alpha_hi - alpha_lo).signum();
-            if slope_towards_hi >= -core.gradient_band.directional(g_proj_k, d_k) {
-                alpha_hi = alpha_lo;
-                f_hi = f_lo;
-                g_hi_dot_d = g_lo_dot_d;
-                hi_deriv_known = lo_deriv_known;
-            }
-            alpha_lo = alpha_j;
-            f_lo = f_j;
-            g_lo_dot_d = g_j_dot_d;
-            lo_deriv_known = true;
+        }
+        hi = trial;
+        if !hi.f.is_finite() && lowest.is_some() {
+            break;
         }
     }
-    // Probing grid before declaring failure
-    if let Some((a, f, g, kind)) = probe_alphas(
-        core,
-        obj_fn,
-        oracle,
-        x_k,
-        d_k,
-        f_k,
-        g_k,
-        alpha_lo.min(alpha_hi),
-        alpha_lo.max(alpha_hi),
-        core.gradient_band,
-        core.grad_drop_factor,
-        &mut func_evals,
-        &mut grad_evals,
-    ) {
-        return Ok((a, f, g, func_evals, grad_evals, kind));
-    }
-    core.keep_lowest(best);
-    Err(LineSearchError::MaxAttempts {
-        attempts: max_zoom_attempts,
-        func_evals,
-        grad_evals,
-    })
+    end_search(
+        lowest,
+        LineSearchError::MaxAttempts {
+            attempts: ZOOM_MAX_ATTEMPTS,
+            func_evals,
+            grad_evals,
+        },
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn probe_alphas<ObjFn>(
-    core: &mut BfgsCore,
-    obj_fn: &mut ObjFn,
-    oracle: &mut FirstOrderCache,
-    x_k: &Array1<f64>,
-    d_k: &Array1<f64>,
-    f_k: f64,
-    g_k: &Array1<f64>,
-    a_lo: f64,
-    a_hi: f64,
-    gradient_band: ValueBand,
-    drop_factor: f64,
-    fe: &mut usize,
-    ge: &mut usize,
-) -> Option<(f64, f64, Array1<f64>, AcceptKind)>
-where
-    ObjFn: FirstOrderObjective,
-{
-    let cands = [0.2, 0.5, 0.8].map(|t| a_lo + t * (a_hi - a_lo));
-    let g_proj_k = core.projected_gradient(x_k, g_k);
-    let gk_norm = g_proj_k.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let epsG = gradient_band.directional(&g_proj_k, d_k);
-    let mut best: Option<(f64, f64, Array1<f64>, AcceptKind)> = None;
-    for &a in &cands {
-        if !a.is_finite() || a <= 0.0 {
-            continue;
-        }
-        let (x, s, _) = core.project_with_step(x_k, d_k, a);
-        let step_ok = !core.projected_step_small(x_k, &s);
-        if !step_ok {
-            continue;
-        }
-        let f = match bfgs_eval_cost(oracle, obj_fn, &x, fe) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-        if !f.is_finite() {
-            continue;
-        }
-        let gkTs = g_proj_k.dot(&s);
-        let (f, g) = match bfgs_eval_cost_grad(oracle, obj_fn, &x, fe, ge) {
-            Ok(sample) => sample,
-            Err(_) => continue,
-        };
-        if !f.is_finite() || g.iter().any(|v| !v.is_finite()) {
-            continue;
-        }
-        let g_proj = core.projected_gradient(&x, &g);
-        let gi_norm = g_proj.dot(&g_proj).sqrt();
-        let g_trial_dot_d = directional_derivative(&g_proj, &s, a, d_k);
-        let gk_dot_d_eff = directional_derivative(&g_proj_k, &s, a, d_k);
-        let fmax = if core.gll.is_empty() {
-            f_k
-        } else {
-            core.gll.fmax()
-        };
-        if let Some(kind) = classify_line_search_accept(
-            core,
-            step_ok,
-            f_k,
-            fmax,
-            f,
-            gkTs,
-            g_trial_dot_d,
-            gk_dot_d_eff,
-            gi_norm,
-            gk_norm,
-            drop_factor,
-            core.value_gap_band(f_k, f),
-            epsG,
-            core.c2_adapt,
-        ) && best.as_ref().map(|(fb, _, _, _)| f < *fb).unwrap_or(true)
-        {
-            best = Some((f, a, g, kind));
-        }
-    }
-    best.map(|(f, a, g, kind)| (a, f, g, kind))
+/// The minimum of the cubic through the values and slopes of a bracket's two ends, if it lies
+/// between them (Nocedal and Wright, (3.59)).
+fn cubic_minimum(one: BracketEnd, other: BracketEnd) -> Option<f64> {
+    let (left, right) = if one.alpha <= other.alpha {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    let width = right.alpha - left.alpha;
+    let d1 = left.slope + right.slope - 3.0 * (right.f - left.f) / width;
+    let d2 = (d1 * d1 - left.slope * right.slope).sqrt();
+    let alpha =
+        right.alpha - width * (right.slope + d2 - d1) / (right.slope - left.slope + 2.0 * d2);
+    (alpha >= left.alpha && alpha <= right.alpha).then_some(alpha)
 }
 
 #[cfg(test)]
@@ -13917,9 +11431,9 @@ mod tests {
     //    that our results (final point and iteration count) are equivalent.
 
     use super::{
-        AcceptedStep, ArcError, AutoSecondOrderSolver, BACKTRACKING_MAX_ATTEMPTS, BacktrackConfig,
+        AcceptedStep, ArcError, AutoSecondOrderSolver, WOLFE_MAX_ATTEMPTS, BacktrackConfig,
         BatchZerothOrderObjective, Bfgs, BfgsError, Bounds, CostStallConfig, CostStallState,
-        DecrementBands, DecrementVerdict, FallbackPolicy, FirstOrderCache, FirstOrderObjective,
+        DecrementBands, DecrementVerdict, FallbackPolicy, FirstOrderObjective,
         FirstOrderObjectiveInto, FirstOrderSample, FirstOrderWorkspace, FixedPoint,
         FixedPointObjective, FixedPointSample, FixedPointStatus, FusedObjective, GradientTolerance,
         HessianMaterialization, HessianOperator, HessianValue, InitialMetric, IterationInfo,
@@ -14342,18 +11856,6 @@ mod tests {
     /// A function with a maximum at 0, guaranteed to fail the Wolfe curvature condition.
     fn non_convex_max(x: &Array1<f64>) -> (f64, Array1<f64>) {
         (-x.dot(x), -2.0 * x)
-    }
-
-    #[test]
-    fn probe_best_ignores_nonfinite() {
-        let x0 = array![0.0];
-        let g0 = array![1.0];
-        let mut best = super::ProbeBest::new(&x0, 0.0, &g0);
-        let x1 = array![1.0];
-        let g1 = array![f64::NAN];
-        best.consider(&x1, -1.0, &g1);
-        assert!(best.f.is_finite());
-        assert_eq!(best.x[0], 0.0);
     }
 
     #[test]
@@ -15645,33 +13147,6 @@ mod tests {
     }
 
     #[test]
-    fn bfgs_local_mode_forces_strict_search_policy() {
-        let mut core = super::BfgsCore::new(array![0.0, 0.0]);
-        core.initial_grad_norm = 10.0;
-        core.primary_strategy = super::LineSearchStrategy::Backtracking;
-        core.c1_adapt = 1e-3;
-        core.c2_adapt = 0.1;
-        core.flat_accept_streak = 3;
-        core.curv_slack_scale = 0.25;
-        core.grad_drop_factor = 0.95;
-        core.gll.set_cap(8);
-
-        core.refresh_local_mode(1e-3);
-
-        assert!(core.local_mode);
-        assert!(matches!(
-            core.primary_strategy,
-            super::LineSearchStrategy::StrongWolfe
-        ));
-        assert!((core.c1_adapt - core.c1).abs() < 1e-16);
-        assert!((core.c2_adapt - core.c2).abs() < 1e-16);
-        assert_eq!(core.flat_accept_streak, 0);
-        assert!((core.curv_slack_scale - 1.0).abs() < 1e-16);
-        assert!((core.grad_drop_factor - 0.9).abs() < 1e-16);
-        assert_eq!(core.gll.cap, 1);
-    }
-
-    #[test]
     fn line_search_preserves_bracket_across_projected_bound_kink() {
         let x_k = array![0.0];
         let d_k = array![1.0];
@@ -15679,9 +13154,7 @@ mod tests {
         let g_k = array![-10.0];
         let mut core = super::BfgsCore::new(x_k.clone());
         core.bounds = Some(bounds(array![-10.0], array![6.0], 1e-12).spec);
-        // This regression is about bracketing/zoom. Keep the independent
-        // gradient-norm-drop acceptor from ending the expansion at alpha=1.
-        core.grad_drop_factor = 0.01;
+        core.c2 = 0.1;
         let mut oracle = super::FirstOrderCache::new(x_k.len());
         let mut objective = bfgs_oracle(|x: &Array1<f64>| {
             let residual = x[0] - 5.0;
@@ -15696,8 +13169,6 @@ mod tests {
             &d_k,
             f_k,
             &g_k,
-            1e-4,
-            0.1,
         )
         .expect("zoom must retain the smooth side of a bound-kink bracket");
 
@@ -15737,8 +13208,6 @@ mod tests {
                 &array![1.0],
                 value,
                 &gradient,
-                1e-4,
-                0.9,
             )
             .expect("the bracket [1, 2] holds a minimum");
             assert!(matches!(kind, super::AcceptKind::StrongWolfe), "{minimum}: {kind:?}");
@@ -15909,7 +13378,7 @@ mod tests {
         // a statement about the objective. (A depth of a thousand bands in
         // `α|gᵀd|` alone is not enough: with `c1` near 1e-4 the demanded share
         // would still sit inside the band and the relaxed test would accept.)
-        let deep = 1.0e3 * band / core.c1_adapt;
+        let deep = 1.0e3 * band / core.c1;
         assert!(!core.accept_armijo(f_k, -deep, f_k));
         let miss = core
             .last_armijo_miss
@@ -15927,33 +13396,18 @@ mod tests {
     }
 
     #[test]
-    fn probe_alphas_respects_armijo() {
-        let x_k = array![1.0];
-        let f_k = 1.0;
-        let g_k = array![2.0];
-        let d_k = array![2.0]; // ascent direction
-        let mut core = super::BfgsCore::new(x_k.clone());
-        let mut oracle = super::FirstOrderCache::new(x_k.len());
-        let gradient_band = core.gradient_band;
-        let drop_factor = core.grad_drop_factor;
-        let mut fe = 0usize;
-        let mut ge = 0usize;
-        let res = super::probe_alphas(
-            &mut core,
+    fn a_line_search_along_an_ascent_direction_fails() {
+        let start = array![1.0];
+        let outcome = super::line_search(
+            &mut super::BfgsCore::new(start.clone()),
             &mut bfgs_oracle(|x: &Array1<f64>| (x.dot(x), 2.0 * x)),
-            &mut oracle,
-            &x_k,
-            &d_k,
-            f_k,
-            &g_k,
-            0.0,
+            &mut super::FirstOrderCache::new(1),
+            &start,
+            &array![2.0],
             1.0,
-            gradient_band,
-            drop_factor,
-            &mut fe,
-            &mut ge,
+            &array![2.0],
         );
-        assert!(res.is_none());
+        assert!(outcome.is_err());
     }
 
     #[test]
@@ -15982,8 +13436,6 @@ mod tests {
             alpha_hi,
             &d_k,
         );
-        let c1 = core.c1;
-        let c2 = core.c2;
 
         let r = super::zoom(
             &mut core,
@@ -15992,17 +13444,18 @@ mod tests {
             &x_k,
             &d_k,
             f_k,
-            &g_k,
             &g_proj_k,
-            g_proj_k.dot(&d_k),
-            c1,
-            c2,
-            alpha_lo,
-            alpha_hi,
-            f_lo,
-            f_hi,
-            g_lo_dot_d,
-            g_hi_dot_d,
+            super::BracketEnd {
+                alpha: alpha_lo,
+                f: f_lo,
+                slope: g_lo_dot_d,
+            },
+            super::BracketEnd {
+                alpha: alpha_hi,
+                f: f_hi,
+                slope: g_hi_dot_d,
+            },
+            None,
             0,
             0,
         );
@@ -16040,8 +13493,6 @@ mod tests {
             alpha_hi,
             &d_k,
         );
-        let c1 = core.c1;
-        let c2 = core.c2;
 
         let r = super::zoom(
             &mut core,
@@ -16050,17 +13501,18 @@ mod tests {
             &x_k,
             &d_k,
             f_k,
-            &g_k,
             &g_proj_k,
-            g_proj_k.dot(&d_k),
-            c1,
-            c2,
-            alpha_lo,
-            alpha_hi,
-            f_lo,
-            f_hi,
-            g_lo_dot_d,
-            g_hi_dot_d,
+            super::BracketEnd {
+                alpha: alpha_lo,
+                f: f_lo,
+                slope: g_lo_dot_d,
+            },
+            super::BracketEnd {
+                alpha: alpha_hi,
+                f: f_hi,
+                slope: g_hi_dot_d,
+            },
+            None,
             0,
             0,
         );
@@ -16082,8 +13534,6 @@ mod tests {
         };
         let (f_k, g_k) = fg(&x_k);
         let d_k = array![1.0];
-        let c1 = core.c1;
-        let c2 = core.c2;
 
         let r = super::line_search(
             &mut core,
@@ -16093,8 +13543,6 @@ mod tests {
             &d_k,
             f_k,
             &g_k,
-            c1,
-            c2,
         );
 
         assert!(matches!(
@@ -16103,135 +13551,143 @@ mod tests {
         ));
     }
 
+    /// A linear descent has the slope -1 everywhere, so no step meets the curvature condition.
+    /// The search ends with the longest step it tried, which is the lowest.
     #[test]
-    fn backtracking_accepts_armijo_descent_without_wolfe_curvature() {
-        let x_k = array![0.0];
-        let mut core = super::BfgsCore::new(x_k.clone());
-        let mut oracle = super::FirstOrderCache::new(x_k.len());
-        let f_k = 0.0;
-        let g_k = array![-1.0];
-        let d_k = array![1.0];
-
-        // A linear descent has no point satisfying the Strong-Wolfe curvature
-        // condition: its directional derivative is -1 everywhere. Classical
-        // Armijo backtracking must accept alpha=1 immediately instead of
-        // halving a strictly improving step toward the incumbent.
-        let (alpha, f_new, _, func_evals, grad_evals, kind) = super::bfgs_backtracking_line_search(
-            &mut core,
+    fn a_line_search_without_a_wolfe_point_returns_its_lowest_trial() {
+        let start = array![0.0];
+        let (alpha, value, _, _, _, kind) = super::line_search(
+            &mut super::BfgsCore::new(start.clone()),
             &mut bfgs_oracle(|x: &Array1<f64>| (-x[0], array![-1.0])),
-            &mut oracle,
-            &x_k,
-            &d_k,
-            f_k,
-            &g_k,
+            &mut super::FirstOrderCache::new(1),
+            &start,
+            &array![1.0],
+            0.0,
+            &array![-1.0],
         )
-        .expect("Armijo recovery must accept a finite sufficient-decrease step");
-
-        assert_eq!(alpha, 1.0);
-        assert_eq!(f_new, -1.0);
+        .expect("every trial lies below the start");
+        assert_eq!(alpha, 2.0_f64.powi(super::WOLFE_MAX_ATTEMPTS as i32 - 1));
+        assert_eq!(value, -alpha);
         assert!(matches!(kind, super::AcceptKind::Armijo));
-        assert!(func_evals <= 2, "recovery spent {func_evals} value probes");
-        assert_eq!(grad_evals, 1);
     }
 
+    /// The trial at 4 lies beyond the domain. The one at 2 is good and is the answer, without
+    /// another evaluation.
     #[test]
-    fn backtracking_accepts_strong_wolfe_in_local_mode() {
-        let x_k = array![1.0];
-        let mut core = super::BfgsCore::new(x_k.clone());
-        core.local_mode = true;
-
-        let mut oracle = super::FirstOrderCache::new(x_k.len());
-        let f_k = x_k.dot(&x_k);
-        let g_k = 2.0 * x_k.clone();
-        let d_k = -g_k.clone();
-
-        let (alpha, f_new, g_new, _, _, kind) = super::bfgs_backtracking_line_search(
-            &mut core,
-            &mut bfgs_oracle(|x: &Array1<f64>| (x.dot(x), 2.0 * x)),
-            &mut oracle,
-            &x_k,
-            &d_k,
-            f_k,
-            &g_k,
+    fn a_refused_trial_ends_the_line_search_at_its_lowest_point() {
+        let start = array![0.0];
+        let mut trials = 0;
+        let (alpha, value, _, _, _, kind) = super::line_search(
+            &mut super::BfgsCore::new(start.clone()),
+            &mut bfgs_oracle(|x: &Array1<f64>| {
+                trials += 1;
+                let value = if x[0] > 3.0 { f64::NAN } else { -x[0] };
+                (value, array![-1.0])
+            }),
+            &mut super::FirstOrderCache::new(1),
+            &start,
+            &array![1.0],
+            0.0,
+            &array![-1.0],
         )
-        .expect("local mode should still accept strong-Wolfe decreases");
+        .expect("the trials at 1 and 2 lie below the start");
+        assert_eq!((alpha, value), (2.0, -2.0));
+        assert!(matches!(kind, super::AcceptKind::Armijo));
+        assert_eq!(trials, 5, "a value and a gradient at 1 and 2, the value at 4");
+    }
 
-        assert!((alpha - 0.5).abs() < 1e-12);
-        assert!(f_new < f_k);
-        assert!(g_new.iter().all(|v| v.is_finite()));
+    /// The step halves as often as it must to come back into the domain, not only three times.
+    #[test]
+    fn a_line_search_halves_its_step_until_the_objective_can_be_evaluated() {
+        let start = array![0.0];
+        let (alpha, _, _, _, _, _) = super::line_search(
+            &mut super::BfgsCore::new(start.clone()),
+            &mut bfgs_oracle(|x: &Array1<f64>| {
+                let value = if x[0] > 1e-3 { f64::NAN } else { -x[0] };
+                (value, array![-1.0])
+            }),
+            &mut super::FirstOrderCache::new(1),
+            &start,
+            &array![1.0],
+            0.0,
+            &array![-1.0],
+        )
+        .expect("a short enough step lies in the domain");
+        assert_eq!(alpha, 2.0_f64.powi(-10));
+    }
+
+    /// Next to a large constant the full step's decrease is smaller than the rounding of the
+    /// values. The step is exact, and the search takes it without looking at others.
+    #[test]
+    fn a_first_trial_is_not_compared_with_an_earlier_one() {
+        let start = array![1e-6];
+        let (alpha, _, _, evaluations, _, kind) = super::line_search(
+            &mut super::BfgsCore::new(start.clone()),
+            &mut bfgs_oracle(|x: &Array1<f64>| (1e4 + 0.5 * x.dot(x), x.clone())),
+            &mut super::FirstOrderCache::new(1),
+            &start,
+            &array![-1e-6],
+            1e4,
+            &start,
+        )
+        .expect("the full step ends at the minimum");
+        assert_eq!(alpha, 1.0);
         assert!(matches!(kind, super::AcceptKind::StrongWolfe));
+        assert_eq!(evaluations, 2);
     }
 
     #[test]
-    fn backtracking_accepts_armijo_descent_past_a_maximum() {
-        let x_k = array![1.0];
-        let mut core = super::BfgsCore::new(x_k.clone());
-        let mut oracle = super::FirstOrderCache::new(x_k.len());
-        let (f_k, g_k) = non_convex_max(&x_k);
-        let d_k = array![1.0];
-
-        // Along d = +1 from x = 1, f = -x^2 falls faster than its linear model,
-        // so Armijo holds at alpha = 1 (f: -1 -> -4). The directional derivative
-        // doubles (-2 -> -4), so the Strong-Wolfe curvature condition fails, and
-        // so do the approximate-Wolfe, nonmonotone and gradient-drop acceptors.
-        // The recovery search keeps the sufficient decrease instead of halving
-        // back toward the incumbent.
-        let (alpha, f_new, g_new, _, _, kind) = super::bfgs_backtracking_line_search(
-            &mut core,
-            &mut bfgs_oracle(non_convex_max),
-            &mut oracle,
-            &x_k,
-            &d_k,
-            f_k,
-            &g_k,
-        )
-        .expect("Armijo recovery must accept a sufficient decrease without curvature");
-
-        assert_eq!(alpha, 1.0);
-        assert_eq!(f_new, -4.0);
-        assert_eq!(g_new[0], -4.0);
-        assert!(matches!(kind, super::AcceptKind::Armijo));
+    fn a_step_that_reaches_the_tolerance_converges_although_it_is_the_last_allowed() {
+        let solution = Bfgs::new(array![1.0], bfgs_oracle(|x: &Array1<f64>| (0.5 * x.dot(x), x.clone())))
+            .with_max_iterations(iters(1))
+            .run()
+            .expect("the only step ends at the minimum");
+        assert_eq!(solution.final_point[0], 0.0);
     }
 
+    /// The gradient is small against `1 + |x|` everywhere here, and every step still lowers the
+    /// value by far more than its rounding. Such a run hasn't stalled.
     #[test]
-    fn local_mode_disables_only_gll_extension() {
-        let mut core = super::BfgsCore::new(array![0.0]);
-        let fmax = 2.0;
-        let gk_ts = -0.1;
-        let f_trial = 1.5;
-
-        assert!(!core.accept_armijo(1.0, gk_ts, f_trial));
-        assert!(core.accept_gll_nonmonotone(fmax, gk_ts, f_trial));
-
-        core.local_mode = true;
-        assert!(!core.accept_gll_nonmonotone(fmax, gk_ts, f_trial));
+    fn a_run_whose_value_still_falls_has_not_stalled() {
+        let valley = |x: &Array1<f64>| {
+            let root = (1.0 + (x[0] - 1e3).powi(2)).sqrt();
+            (1e-6 * root, array![1e-6 * (x[0] - 1e3) / root])
+        };
+        let solution = Bfgs::new(array![10.0], bfgs_oracle(valley))
+            .with_tolerance(tol(1e-7))
+            .with_max_iterations(iters(200))
+            .run()
+            .expect("a smooth valley has a minimum");
+        assert!(
+            (solution.final_point[0] - 1e3).abs() < 1.0,
+            "stopped at {} by {:?}",
+            solution.final_point[0],
+            solution.termination
+        );
     }
 
     /// `|x - 1.3|` has the slope 1 on both sides, so no step meets the curvature condition. The
     /// refinement comes much closer to the minimum than the trials before it.
     #[test]
-    fn a_failed_line_search_keeps_the_lowest_point_of_its_refinement() {
+    fn a_line_search_returns_the_lowest_point_of_its_refinement() {
         let wedge = |x: &Array1<f64>| {
             let distance = x[0] - 1.3;
             (distance.abs(), array![distance.signum()])
         };
         let start = array![0.0];
         let (value, gradient) = wedge(&start);
-        let mut core = super::BfgsCore::new(start.clone());
-        let outcome = super::line_search(
-            &mut core,
+        let (_, found, _, _, _, kind) = super::line_search(
+            &mut super::BfgsCore::new(start.clone()),
             &mut bfgs_oracle(wedge),
             &mut super::FirstOrderCache::new(1),
             &start,
             &array![1.0],
             value,
             &gradient,
-            1e-4,
-            0.9,
-        );
-        assert!(outcome.is_err(), "no point of the wedge has a smaller slope");
-        let kept = core.global_best.expect("a point below the start was evaluated");
-        assert!(kept.f < 0.05, "kept {} at {}", kept.f, kept.x[0]);
+        )
+        .expect("many trials lie below the start");
+        assert!(matches!(kind, super::AcceptKind::Armijo));
+        assert!(found < 0.05, "the lowest trial is {found}");
     }
 
     #[test]
@@ -16239,8 +13695,6 @@ mod tests {
         let x0 = array![0.0];
         let mut core = super::BfgsCore::new(x0.clone());
         let mut oracle = super::FirstOrderCache::new(x0.len());
-        let c1 = core.c1;
-        let c2 = core.c2;
         let fg = |x: &Array1<f64>| {
             if x[0] > 0.0 {
                 (f64::NEG_INFINITY, array![1.0])
@@ -16250,7 +13704,6 @@ mod tests {
         };
         let (f_k, g_k) = fg(&x0);
         let mut obj = bfgs_oracle(fg);
-        core.global_best = Some(super::ProbeBest::new(&x0, f_k, &g_k));
         let d_k = array![1.0];
         let r = super::line_search(
             &mut core,
@@ -16260,16 +13713,8 @@ mod tests {
             &d_k,
             f_k,
             &g_k,
-            c1,
-            c2,
         );
         assert!(r.is_err());
-        assert!(
-            core.global_best
-                .as_ref()
-                .map(|b| b.f.is_finite())
-                .unwrap_or(false)
-        );
     }
 
     #[test]
@@ -16436,6 +13881,71 @@ mod tests {
             .expect("recoverable trial errors should shrink trust region and recover");
         assert!((sol.final_point[0] - 1.0).abs() < 1e-6);
         assert!(gradient_norm(&sol) < 1e-6);
+    }
+
+    /// `e^x - 3x` with a gradient whose band is far wider than its error: no point certifies, and
+    /// beside the minimum every step promises less than the values resolve. The run has to end.
+    #[test]
+    fn newton_trust_region_ends_where_no_step_can_be_resolved() {
+        for start in [0.0, 0.5, 1.0, 2.5] {
+            let outcome = NewtonTrustRegion::new(
+                array![start],
+                BandedSecondOrder {
+                    inner: |x: &Array1<f64>| {
+                        let e = x[0].exp();
+                        (e - 3.0 * x[0], array![e - 3.0], array![[e]])
+                    },
+                    bands: Some(DecrementBands {
+                        objective: 1e-15,
+                        tolerance: 1e-15,
+                        gradient: array![1e-6],
+                        hessian: 1e-15,
+                    }),
+                },
+            )
+            .with_profile(Profile::Deterministic)
+            .with_max_iterations(iters(1000))
+            .run();
+            match outcome {
+                Err(super::NewtonTrustRegionError::NoiseFloor { last_solution }) => {
+                    assert!((last_solution.final_point[0] - 3.0_f64.ln()).abs() < 1e-7);
+                    assert!(matches!(
+                        last_solution.termination,
+                        TerminationReason::ModelNoiseFloor { .. }
+                    ));
+                }
+                other => panic!("from {start}: {other:?}"),
+            }
+        }
+    }
+
+    /// The Newton step is 1e-3 long and the radius 1. The objective refuses it, and the next trial
+    /// is another point.
+    #[test]
+    fn newton_trust_region_never_asks_a_refused_point_again() {
+        let refused = Mutex::new(Vec::new());
+        let solution = NewtonTrustRegion::new(
+            array![0.0],
+            BandedSecondOrder {
+                inner: |x: &Array1<f64>| {
+                    let value = if x[0] > 7e-4 {
+                        refused.lock().unwrap().push(x[0]);
+                        f64::NAN
+                    } else {
+                        0.5 * (x[0] - 1e-3).powi(2)
+                    };
+                    (value, array![x[0] - 1e-3], array![[1.0]])
+                },
+                bands: None,
+            },
+        )
+        .with_profile(Profile::Deterministic)
+        .with_tolerance(tol(6e-4))
+        .with_max_iterations(iters(50))
+        .run()
+        .expect("half the step is allowed and good enough");
+        assert!((solution.final_point[0] - 5e-4).abs() < 1e-12);
+        assert_eq!(refused.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -17429,16 +14939,6 @@ mod tests {
     }
 
     #[test]
-    fn stagnation_guard_requires_projected_gradient() {
-        let core = super::BfgsCore::new(array![0.0, 0.0]);
-        let g_large = array![1.0, -1.0];
-        let g_small = array![1e-6, 0.0];
-
-        assert!(!core.stagnation_converged(&g_large, 1e-5));
-        assert!(core.stagnation_converged(&g_small, 1e-5));
-    }
-
-    #[test]
     fn direction_constraints_apply_axis_caps_after_gradient_reset() {
         let mut core = super::BfgsCore::new(array![0.0, 0.0]);
         core.axis_step_caps = Some(array![0.25, 0.5]);
@@ -17453,13 +14953,9 @@ mod tests {
         assert!(d[1] > 0.0);
     }
 
-    /// End-to-end regression for the critical-reset path in BFGS:
-    /// when both Wolfe and Backtracking line searches fail and the
-    /// optimizer falls back to `present_d_k = -projected_gradient`,
-    /// the reset direction must still go through `constrain_search_direction`
-    /// so per-axis step caps are enforced. Prior to the fix the reset used
-    /// `-g_k.clone()` directly, allowing a single bad iteration to step
-    /// well past the cap.
+    /// When a line search fails and the run starts afresh along the projected
+    /// gradient, that direction must still go through `constrain_search_direction`
+    /// so per-axis step caps are enforced.
     #[test]
     fn bfgs_critical_reset_respects_axis_step_caps() {
         use std::sync::{Arc, Mutex};
@@ -17514,9 +15010,8 @@ mod tests {
             trial_log: Arc::clone(&trial_log),
         };
 
-        // `Profile::Robust` selects Backtracking as the primary line
-        // search, which is the path that contains the critical-reset
-        // branch we are guarding.
+        // The values are chosen so that searches fail and the run starts afresh
+        // along the raw gradient, which is the branch we are guarding.
         let result = Bfgs::new(array![0.0, 0.0], obj)
             .with_profile(Profile::Robust)
             .with_axis_step_caps(cap.clone())
@@ -17617,7 +15112,7 @@ mod tests {
         let d_k = -g_k.clone();
         let mut core = super::BfgsCore::new(x0.clone());
         let mut oracle = super::FirstOrderCache::new(x0.len());
-        let err = super::bfgs_backtracking_line_search(
+        let err = super::line_search(
             &mut core,
             &mut AlwaysRecoverableTrials,
             &mut oracle,
@@ -17633,10 +15128,10 @@ mod tests {
                 (attempts, LineSearchFailureReason::MaxAttempts)
             }
             super::LineSearchError::StepSizeTooSmall { .. } => (
-                BACKTRACKING_MAX_ATTEMPTS,
+                WOLFE_MAX_ATTEMPTS,
                 LineSearchFailureReason::StepSizeTooSmall,
             ),
-            other => panic!("expected backtracking failure, got: {other:?}"),
+            other => panic!("expected a failed search, got: {other:?}"),
         };
 
         assert!(max_attempts > 0, "max_attempts should never be 0");
@@ -17829,112 +15324,6 @@ mod tests {
     }
 
     #[test]
-    fn test_trust_region_projection_uses_actual_step() {
-        let x0 = array![0.9];
-        let lower = array![0.0];
-        let upper = array![1.0];
-        let mut core = super::BfgsCore::new(x0.clone());
-        core.bounds = Some(super::BoxSpec::new(lower, upper, 1e-8));
-        core.trust_radius = 10.0;
-        let fg = |x: &Array1<f64>| {
-            let f = (x[0] - 2.0).powi(2);
-            let g = array![2.0 * (x[0] - 2.0)];
-            (f, g)
-        };
-        let mut obj = bfgs_oracle(fg);
-        let x_k = core.project_point(&x0);
-        let (f_k, g_k) = fg(&x_k);
-        let mut b_inv = Array2::eye(1);
-        let mut oracle = super::FirstOrderCache::new(x0.len());
-        let mut func_evals = 0;
-        let mut grad_evals = 0;
-        let res = core.try_trust_region_step(
-            &mut obj,
-            &mut oracle,
-            &mut b_inv,
-            &x_k,
-            f_k,
-            &g_k,
-            &mut func_evals,
-            &mut grad_evals,
-        );
-        assert!(res.is_some());
-        let (x_new, f_new, g_new) = res.unwrap();
-        assert!((x_new[0] - 1.0).abs() < 1e-12);
-        assert!(f_new.is_finite());
-        assert!(g_new[0].is_finite());
-    }
-
-    #[test]
-    fn test_bfgs_trust_region_predicted_decrease_respects_active_mask() {
-        let core = super::BfgsCore::new(array![0.0, 0.0]);
-        let b_inv = array![[2.0, 1.0], [1.0, 2.0]];
-        let g_proj = array![0.0, -1.0];
-        let s = array![0.0, 1.0];
-        let active = vec![true, false];
-
-        let pred = core
-            .trust_region_predicted_decrease(&b_inv, &g_proj, &s, Some(&active))
-            .expect("masked predicted decrease should be well-defined");
-
-        assert!(
-            (pred - 0.75).abs() < 1e-9,
-            "unexpected predicted decrease: {pred}"
-        );
-    }
-
-    #[test]
-    fn test_bfgs_trust_region_fallback_freezes_active_bound_coordinates() {
-        let x0 = array![0.0, 0.0];
-        let lower = array![0.0, -10.0];
-        let upper = array![10.0, 10.0];
-        let mut core = super::BfgsCore::new(x0.clone());
-        core.bounds = Some(super::BoxSpec::new(lower, upper, 1e-8));
-        core.trust_radius = 10.0;
-
-        let fg = |x: &Array1<f64>| {
-            let f = (x[0] + 1.0).powi(2) + (x[1] - 2.0).powi(2);
-            let g = array![2.0 * (x[0] + 1.0), 2.0 * (x[1] - 2.0)];
-            (f, g)
-        };
-
-        let mut obj = bfgs_oracle(fg);
-        let x_k = core.project_point(&x0);
-        let (f_k, g_k) = fg(&x_k);
-        let active = core.active_mask(&x_k, &g_k);
-        assert_eq!(active, vec![true, false]);
-
-        let mut b_inv = array![[5.0, 1.0], [1.0, 0.5]];
-        let mut oracle = super::FirstOrderCache::new(x0.len());
-        let mut func_evals = 0;
-        let mut grad_evals = 0;
-        let res = core.try_trust_region_step(
-            &mut obj,
-            &mut oracle,
-            &mut b_inv,
-            &x_k,
-            f_k,
-            &g_k,
-            &mut func_evals,
-            &mut grad_evals,
-        );
-
-        assert!(
-            res.is_some(),
-            "masked trust-region fallback should produce a feasible step"
-        );
-        let (x_new, f_new, g_new) = res.unwrap();
-        assert!(
-            x_new[0].abs() < 1e-12,
-            "active coordinate moved: {:?}",
-            x_new
-        );
-        assert!(x_new[1] > x_k[1]);
-        assert!(f_new < f_k);
-        assert!(g_new.iter().all(|v| v.is_finite()));
-    }
-
-    #[test]
     fn test_flat_with_noise_accepts() {
         let f = |x: &Array1<f64>| {
             let noise = (x.sum() * 1e6).sin() * 1e-12;
@@ -17964,22 +15353,6 @@ mod tests {
         let x0 = array![0.5, 0.5];
         let res = Bfgs::new(x0, bfgs_oracle(f)).run();
         assert!(res.is_ok() || matches!(res, Err(super::BfgsError::MaxIterationsReached { .. })));
-    }
-
-    #[test]
-    fn test_rng_symmetry() {
-        // Ensure the internal RNG produces a roughly symmetric distribution.
-        let x0 = array![0.0];
-        let f = |x: &Array1<f64>| (x[0], array![1.0]);
-        let mut solver = super::Bfgs::new(x0, bfgs_oracle(f));
-        solver.core.rng_state = 12345;
-        let mut sum = 0.0f64;
-        let n = 20_000;
-        for _ in 0..n {
-            sum += solver.next_rand_sym();
-        }
-        let mean = sum / (n as f64);
-        assert!(mean.abs() < 5e-3);
     }
 
     // -----------------------------------------------------------------
@@ -20159,122 +17532,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn probe_memo_serves_exact_repeat_without_re_eval() {
-        // Counts objective invocations; a bitwise-identical repeat probe is
-        // served from the memo, so the second `eval_cost` at the same point
-        // does not touch the objective and does not bump `func_evals`.
-        struct Counting {
-            calls: usize,
-        }
-        impl ZerothOrderObjective for Counting {
-            fn eval_cost(&mut self, x: &Array1<f64>) -> Result<f64, ObjectiveEvalError> {
-                self.calls += 1;
-                Ok(x.dot(x))
-            }
-        }
-        impl FirstOrderObjective for Counting {
-            fn eval_grad(
-                &mut self,
-                x: &Array1<f64>,
-            ) -> Result<FirstOrderSample, ObjectiveEvalError> {
-                self.calls += 1;
-                Ok(FirstOrderSample {
-                    value: x.dot(x),
-                    gradient: 2.0 * x,
-                })
-            }
-        }
-        let mut cache = FirstOrderCache::new(2);
-        cache.enable_probe_memo(8);
-        let mut obj = Counting { calls: 0 };
-        let mut func_evals = 0usize;
-        let a = array![1.0, 2.0];
-        let b = array![3.0, 4.0]; // distinct point evicts nothing at cap 8
-        let c1 = cache.eval_cost(&mut obj, &a, &mut func_evals).unwrap();
-        let _ = cache.eval_cost(&mut obj, &b, &mut func_evals).unwrap();
-        let c2 = cache.eval_cost(&mut obj, &a, &mut func_evals).unwrap();
-        assert_eq!(c1, c2);
-        // Two distinct points evaluated once each; the repeat of `a` is a
-        // memo hit. (`b` displaced `a` from the single-slot `last_x` cache,
-        // so without the memo the repeat would re-run the objective.)
-        assert_eq!(obj.calls, 2, "repeat probe must be served from the memo");
-        assert_eq!(func_evals, 2, "memo hit must not bump func_evals");
-    }
-
-    #[test]
-    fn probe_memo_disabled_by_default_re_evaluates() {
-        struct Counting {
-            calls: usize,
-        }
-        impl ZerothOrderObjective for Counting {
-            fn eval_cost(&mut self, x: &Array1<f64>) -> Result<f64, ObjectiveEvalError> {
-                self.calls += 1;
-                Ok(x.dot(x))
-            }
-        }
-        impl FirstOrderObjective for Counting {
-            fn eval_grad(
-                &mut self,
-                x: &Array1<f64>,
-            ) -> Result<FirstOrderSample, ObjectiveEvalError> {
-                self.calls += 1;
-                Ok(FirstOrderSample {
-                    value: x.dot(x),
-                    gradient: 2.0 * x,
-                })
-            }
-        }
-        let mut cache = FirstOrderCache::new(2);
-        let mut obj = Counting { calls: 0 };
-        let mut func_evals = 0usize;
-        let a = array![1.0, 2.0];
-        let b = array![3.0, 4.0];
-        let _ = cache.eval_cost(&mut obj, &a, &mut func_evals).unwrap();
-        let _ = cache.eval_cost(&mut obj, &b, &mut func_evals).unwrap();
-        let _ = cache.eval_cost(&mut obj, &a, &mut func_evals).unwrap();
-        // No memo: the repeat of `a` re-runs the objective.
-        assert_eq!(obj.calls, 3);
-        assert_eq!(func_evals, 3);
-    }
-
-    #[test]
-    fn probe_memo_cleared_forgets_prior_probes() {
-        struct Counting {
-            calls: usize,
-        }
-        impl ZerothOrderObjective for Counting {
-            fn eval_cost(&mut self, x: &Array1<f64>) -> Result<f64, ObjectiveEvalError> {
-                self.calls += 1;
-                Ok(x.dot(x))
-            }
-        }
-        impl FirstOrderObjective for Counting {
-            fn eval_grad(
-                &mut self,
-                x: &Array1<f64>,
-            ) -> Result<FirstOrderSample, ObjectiveEvalError> {
-                self.calls += 1;
-                Ok(FirstOrderSample {
-                    value: x.dot(x),
-                    gradient: 2.0 * x,
-                })
-            }
-        }
-        let mut cache = FirstOrderCache::new(2);
-        cache.enable_probe_memo(8);
-        let mut obj = Counting { calls: 0 };
-        let mut func_evals = 0usize;
-        let a = array![1.0, 2.0];
-        let b = array![9.0, 9.0];
-        let _ = cache.eval_cost(&mut obj, &a, &mut func_evals).unwrap();
-        cache.clear_probe_memo();
-        // Displace the single-slot `last_x` cache so the repeat can only be
-        // served by the (now-cleared) memo.
-        let _ = cache.eval_cost(&mut obj, &b, &mut func_evals).unwrap();
-        let _ = cache.eval_cost(&mut obj, &a, &mut func_evals).unwrap();
-        assert_eq!(obj.calls, 3, "cleared memo must not serve the old probe");
-    }
 }
 
 #[cfg(test)]
@@ -21187,11 +18444,9 @@ mod termination_provenance_tests {
         // `run` takes `&mut self`, so one configured solver can be driven
         // repeatedly — a multistart driver over seeds is the normal case.
         // A per-run counter left behind by run N makes run N+1 eligible
-        // for a stall exit on its very first iteration, because at k = 0
-        // the flat-objective half of that test is trivially true
-        // (`f_last_accepted == f_k`). The observable symptom is a
-        // "converged" answer after one iteration at a point the
-        // optimizer never worked on.
+        // for a stall exit on its very first iteration. The observable
+        // symptom is a "converged" answer after one iteration at a point
+        // the optimizer never worked on.
         //
         // The objective has to be one BFGS cannot solve in a single
         // step, or `iterations == 1` is the correct answer and the
