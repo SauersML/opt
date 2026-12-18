@@ -59,7 +59,8 @@ pub fn resolvably_below(
     reference - value > reference_resolution + resolution
 }
 
-/// One evaluated sample offered to a [`StallMonitor`].
+/// One evaluated sample offered to a [`StallMonitor`]. A point whose value or gradient can't be
+/// trusted, such as one whose inner solve didn't converge, is a refused trial and not a sample.
 #[derive(Debug, Clone, Copy)]
 pub struct StallSample<'a> {
     pub point: &'a Array1<f64>,
@@ -68,10 +69,6 @@ pub struct StallSample<'a> {
     pub resolution: f64,
     /// Projected gradient norm at `point`.
     pub grad_norm: f64,
-    /// Whether the value and gradient are trustworthy (for example, whether the
-    /// inner solve behind them converged). An untrusted sample never becomes
-    /// the incumbent and reaches no verdict.
-    pub trusted: bool,
     /// The sample's curvature verdict: `Some(false)` is a strict saddle.
     pub curvature_psd: Option<bool>,
 }
@@ -213,7 +210,7 @@ pub struct StallMonitor<C> {
     /// `(value, projected gradient norm, resolution)` of the incumbent when the
     /// previous stall was licensed to continue.
     continuation_incumbent: Option<(f64, f64, f64)>,
-    /// The trusted samples since the last resolved progress, newest last.
+    /// The samples since the last resolved progress, newest last.
     recent: VecDeque<(Array1<f64>, f64)>,
     exit: Option<StallExit>,
     exit_revision: u64,
@@ -436,7 +433,7 @@ impl<C: Clone> StallMonitor<C> {
         let point = self.best_point.clone()?;
         log::debug!(
             "[STALL] stopping at an unprogressing stall: the search stalled again at \
-             value={:.6e} |Pg|={:.3e} after {} trusted sample(s), with no resolved descent and \
+             value={:.6e} |Pg|={:.3e} after {} sample(s), with no resolved descent and \
              no contraction of the projected gradient since the last one",
             self.best_value,
             self.best_grad_norm,
@@ -458,7 +455,7 @@ impl<C: Clone> StallMonitor<C> {
     /// progress, licensing nothing.
     ///
     /// `σ̂ = median_i |f_i − f_{i−1}|`, floored at the value's rounding
-    /// `ε·(1 + |f_best|)`, and `Δ = max_i ‖x_i − x_{i−1}‖₂`, the radius the trusted
+    /// `ε·(1 + |f_best|)`, and `Δ = max_i ‖x_i − x_{i−1}‖₂`, the radius the
     /// samples probed. `σ̂/Δ` bounds the gradient only along the directions the
     /// steps spanned, so it is reported and never widens a band. `None` with fewer
     /// than three differences or a degenerate radius.
@@ -524,7 +521,7 @@ impl<C: Clone> StallMonitor<C> {
     /// Returns `Continue` while the search makes resolved progress or adapts (see
     /// the module docs), and otherwise decides the stall at the incumbent. A
     /// sample inside the band at its own value is stalled whatever its decrease:
-    /// progress pinned at a bound is not feasible descent. The first finite trusted
+    /// progress pinned at a bound is not feasible descent. The first finite
     /// sample is the first incumbent and reaches no verdict.
     ///
     /// A sample becomes the incumbent when its value is the lowest so far, or when its
@@ -540,11 +537,6 @@ impl<C: Clone> StallMonitor<C> {
         let point = sample.point;
         let (value, resolution, grad_norm) = (sample.value, sample.resolution, sample.grad_norm);
         if !value.is_finite() {
-            self.record_window_trial(point);
-            return StallVerdict::Continue;
-        }
-        if !sample.trusted {
-            self.refused_streak = 0;
             self.record_window_trial(point);
             return StallVerdict::Continue;
         }
@@ -610,7 +602,7 @@ impl<C: Clone> StallMonitor<C> {
     /// Fold one finite trial the solver's ratio test rejected.
     ///
     /// The iterate did not move, so this is not a step and reaches no verdict:
-    /// the incumbent and the trusted-sample count are untouched. Its finite value
+    /// the incumbent and the sample count are untouched. Its finite value
     /// ends a run of refused trials, and it is a point the search observed, so it
     /// belongs to the replay identity. The payload staged for it is dropped.
     pub fn observe_rejected_trial(&mut self, point: &Array1<f64>) {
@@ -754,9 +746,9 @@ impl<C: Clone> StallMonitor<C> {
     ///
     /// `grad_norm` must be the bound-projected residual at the sample, so the
     /// published verdict certifies only a sample stationary in its feasible
-    /// subspace. An untrusted sample, or one resolvably above the incumbent (a
-    /// spurious corner of the box), is folded as an ordinary sample instead, so
-    /// the better incumbent is kept.
+    /// subspace. A sample resolvably above the incumbent (a spurious corner of
+    /// the box) is folded as an ordinary sample instead, so the better incumbent
+    /// is kept.
     pub fn observe_constrained_stationary(
         &mut self,
         sample: StallSample<'_>,
@@ -772,7 +764,7 @@ impl<C: Clone> StallMonitor<C> {
                 self.best_value,
                 self.best_resolution,
             );
-        if !sample.trusted || regresses {
+        if regresses {
             return self.observe(sample, predicted_decrease);
         }
         let payload = self.staged_payload.take();
@@ -892,7 +884,6 @@ mod tests {
             value,
             resolution: RESOLUTION,
             grad_norm,
-            trusted: true,
             curvature_psd: None,
         }
     }
@@ -984,19 +975,14 @@ mod tests {
     }
 
     #[test]
-    fn resolved_progress_continues_and_an_untrusted_sample_is_never_the_incumbent() {
+    fn resolved_progress_continues_and_moves_the_incumbent() {
         let mut stall = monitor();
-        let (a, b, c) = (array![0.0], array![0.1], array![0.2]);
+        let (a, b) = (array![0.0], array![0.1]);
         stall.observe(sample(&a, 1.0, 1.0), 0.0);
         assert_eq!(
             stall.observe(sample(&b, 0.5, 1.0), 0.0),
             StallVerdict::Continue
         );
-        let untrusted = StallSample {
-            trusted: false,
-            ..sample(&c, 0.1, 1.0)
-        };
-        assert_eq!(stall.observe(untrusted, 0.0), StallVerdict::Continue);
         assert_eq!(stall.best_value(), 0.5);
         assert_eq!(stall.best_point(), Some(&b));
     }

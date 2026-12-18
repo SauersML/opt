@@ -4241,7 +4241,6 @@ impl CostStallState {
             value,
             resolution,
             grad_norm: grad_proj_norm,
-            trusted: true,
             curvature_psd: None,
         };
         let exit = match self.monitor.observe(sample, predicted_decrease) {
