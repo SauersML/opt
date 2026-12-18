@@ -7893,8 +7893,10 @@ impl ArcCore {
         // with the `sigma_max` ceiling to detect a saturated model the
         // same way `NewtonTrustRegionCore` detects a collapsed radius.
         let mut consecutive_rejections = 0usize;
+        // Length of the trial last refused at this iterate, infinite once a trial is accepted.
+        let mut refused_step_norm = f64::INFINITY;
 
-        for k in 0..self.max_iterations {
+        'search: for k in 0..self.max_iterations {
             // The saturated-model verdict. Once `sigma` is pinned at `sigma_max`, an
             // iteration that refuses its trial leaves the iterate, the gradient, the
             // Hessian and `sigma` unchanged, so the next iteration re-solves the same
@@ -7950,7 +7952,7 @@ impl ArcCore {
                         ));
                     }
                     self.escalate_sigma_on_failure(&mut model_failure_streak);
-                    continue;
+                    continue 'search;
                 }};
             }
             // Per-iter observer notification. Mirrors `NewtonTrustRegionCore::run`;
@@ -7998,40 +8000,40 @@ impl ArcCore {
                 &h_model_workspace
             };
             let any_active = active.iter().copied().any(|v| v);
-            // Solve the cubic model in the full space while masking bound-active
-            // coordinates instead of materializing reduced subspaces.
-            let step = if any_active {
-                if !any_free_variables(&active) {
-                    // All coordinates are active at their bounds: increase sigma and retry.
-                    // `kkt_projected_gradient` zeroes every coordinate this mask marks
-                    // active, so the stationarity test above already returns here; the
-                    // verdict keeps this path from spinning if the two ever disagree.
-                    refuse_or_escalate!("every coordinate is active at its bound");
+            if any_active && !any_free_variables(&active) {
+                // `kkt_projected_gradient` zeroes every coordinate this mask marks
+                // active, so the stationarity test above already returns here; the
+                // verdict keeps this path from spinning if the two ever disagree.
+                refuse_or_escalate!("every coordinate is active at its bound");
+            }
+            // The cubic model is solved in the full space with the bound-active
+            // coordinates masked.
+            //
+            // A refused trial says that the model does not hold that far out, so the
+            // next one goes at most half as far. One doubling of `sigma` does not ensure
+            // it: a step cut off at a bound, or a Newton step that a small `sigma` does
+            // not hold back, comes out as long as before, and the objective is evaluated
+            // again where it was just refused. The model is solved without the objective,
+            // so `sigma` grows here until the step is short enough.
+            let (step, mut candidate) = loop {
+                let Some(step) = self.solve_arc_subproblem(
+                    h_model,
+                    &g_proj_k,
+                    self.sigma,
+                    any_active.then_some(active.as_slice()),
+                    &x_k,
+                ) else {
+                    refuse_or_escalate!("the cubic subproblem produced no step");
+                };
+                let Some(candidate) =
+                    self.prepare_arc_trial(&x_k, &step, &g_proj_k, h_model, &active)
+                else {
+                    refuse_or_escalate!("prepare_arc_trial refused the trial");
+                };
+                if candidate.step_norm <= 0.5 * refused_step_norm || self.sigma >= self.sigma_max {
+                    break (step, candidate);
                 }
-                match self.solve_arc_subproblem(h_model, &g_proj_k, self.sigma, Some(&active), &x_k)
-                {
-                    Some(s) => s,
-                    None => {
-                        // Failed subproblem solve: moderate growth first, stronger only
-                        // after repeated failures.
-                        refuse_or_escalate!("the masked cubic subproblem produced no step");
-                    }
-                }
-            } else {
-                match self.solve_arc_subproblem(h_model, &g_proj_k, self.sigma, None, &x_k) {
-                    Some(s) => s,
-                    None => {
-                        // Failed subproblem solve: moderate growth first, stronger only
-                        // after repeated failures.
-                        refuse_or_escalate!("the cubic subproblem produced no step");
-                    }
-                }
-            };
-
-            let Some(mut candidate) =
-                self.prepare_arc_trial(&x_k, &step, &g_proj_k, h_model, &active)
-            else {
-                refuse_or_escalate!("prepare_arc_trial refused the trial");
+                self.sigma = (self.sigma * self.gamma2).min(self.sigma_max);
             };
 
             // Numerical-convergence guard: when the predicted reduction
@@ -8101,6 +8103,7 @@ impl ArcCore {
                         None,
                         Some(self.sigma),
                     );
+                    refused_step_norm = candidate.step_norm;
                     // A step below the floor that the objective refuses is
                     // the floor verdict the unbanded path reports unevaluated.
                     if below_noise_floor {
@@ -8271,8 +8274,10 @@ impl ArcCore {
                 h_k = h_trial;
                 b_k = b_trial;
                 consecutive_rejections = 0;
+                refused_step_norm = f64::INFINITY;
             } else {
                 consecutive_rejections += 1;
+                refused_step_norm = s_norm;
                 // ARC escalates `sigma` instead of shrinking a radius,
                 // so its analogue of "the region cannot shrink further"
                 // is "the regularization cannot grow further". Once
@@ -16591,6 +16596,49 @@ mod tests {
             .expect("recoverable ARC trial failures should trigger retries and recover");
         assert!((sol.final_point[0] - 1.0).abs() < 1e-6);
         assert!(gradient_norm(&sol) < 1e-6);
+    }
+
+    /// A flat ramp down to a well at `x = 1` and a plateau above everything right of it, on a
+    /// box that ends at 40. The run starts on the ramp with almost no regularization, so its
+    /// first trial is the bound, 60 away, and the ratio test refuses it. Doubling `sigma` from
+    /// 1e-8 leaves the next trials at that bound; each trial after a refusal has to be at most
+    /// half as long as the one refused.
+    #[test]
+    fn arc_goes_at_most_half_as_far_after_a_refused_trial() {
+        let well = |x: &Array1<f64>| {
+            let d = x[0] - 1.0;
+            let e = (-d * d / 200.0).exp();
+            let curvature = e * (1.0 / 100.0 - d * d / 10_000.0);
+            (-e, array![e * d / 100.0], array![[curvature]])
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let solution = super::Arc::new(array![-20.0], SecondOrderFn::new(well))
+            .with_bounds(Bounds::new(array![-60.0], array![40.0], 1e-9).unwrap())
+            .with_initial_regularization(1e-8)
+            .with_tolerance(tol(1e-9))
+            .with_max_iterations(iters(100))
+            .with_observer(DecisionLog(Arc::clone(&log)))
+            .run()
+            .expect("ARC ends in the well");
+        assert!((solution.final_point[0] - 1.0).abs() < 1e-5, "{solution:?}");
+        let decisions = log.lock().expect("decision log").clone();
+        let (accepted, first) = decisions.first().expect("a decided step");
+        assert!(
+            !accepted && (first.step_norm - 60.0).abs() < 1e-9,
+            "fixture: the first trial is the bound, refused: accepted={accepted}, {first:?}"
+        );
+        for pair in decisions.windows(2) {
+            let ((accepted, refused), (_, next)) = (&pair[0], &pair[1]);
+            assert!(
+                *accepted || next.step_norm <= 0.5 * refused.step_norm,
+                "refused at length {}, tried again at {}",
+                refused.step_norm,
+                next.step_norm
+            );
+        }
+        // The bound once, one trial about half as long, then a few steps into the well. With one
+        // doubling per trial the bound alone would be evaluated 13 times.
+        assert!(solution.func_evals <= 12, "{} evaluations", solution.func_evals);
     }
 
     #[test]
