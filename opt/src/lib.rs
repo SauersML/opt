@@ -6643,6 +6643,10 @@ struct ArcCore {
     initial_sample: Option<(Array1<f64>, SecondOrderSample)>,
     gradient_tolerance: Option<GradientTolerance>,
     observer: Option<Box<dyn OptimizerObserver>>,
+    /// Which coordinates are log strengths, empty for none ([`Arc::with_log_strengths`]).
+    log_strengths: Vec<bool>,
+    /// What may be left to gain at the end of a tail.
+    tail_remainder: f64,
 }
 
 struct ArcTrialCandidate {
@@ -7304,6 +7308,8 @@ impl ArcCore {
             initial_sample: None,
             gradient_tolerance: None,
             observer: None,
+            log_strengths: Vec::new(),
+            tail_remainder: 0.0,
         }
     }
 
@@ -7516,6 +7522,64 @@ impl ArcCore {
             return None;
         }
         Some(ArcTrialCandidate {
+            point,
+            step,
+            step_norm,
+            predicted_decrease,
+        })
+    }
+
+    /// The trial at the end of the tails, where nothing but tails is left to gain on.
+    ///
+    /// Along a tail the objective is `V∞ + c·e^{∓x_i}`. Slope and curvature are equal in size
+    /// there, so Newton's step is one unit at every iterate, however far out it is, and the end
+    /// is reached one unit per evaluation. The slope is also what is left to gain, so the trial
+    /// goes to where the slopes together have fallen to a third of `tail_remainder`.
+    ///
+    /// `None` unless the Hessian is positive definite and the other coordinates have at most
+    /// `tail_remainder` left to gain. While they still move, or where the model falls along one of
+    /// them, a long step out can pass the way to a lower minimum.
+    fn tail_end_trial(
+        &self,
+        x: &Array1<f64>,
+        gradient: &Array1<f64>,
+        hessian: &Array2<f64>,
+        active: &[bool],
+    ) -> Option<ArcTrialCandidate> {
+        let n = x.len();
+        let near_one = |ratio: f64| (0.75..=1.25).contains(&ratio);
+        let on_tail = |i: usize| {
+            self.log_strengths.get(i) == Some(&true)
+                && !active[i]
+                && near_one(hessian[[i, i]] / gradient[i].abs())
+        };
+        if !(self.tail_remainder > 0.0) || !(0..n).any(on_tail) {
+            return None;
+        }
+        let spectrum = ReducedSymmetricSpectrum::decompose(hessian, Some(active))?;
+        if !(spectrum.eigenvalues[0] > spectrum.numerical_floor) {
+            return None;
+        }
+        let spectral_step = -spectrum.gradient_coordinates(gradient) / &spectrum.eigenvalues;
+        let newton = spectrum.embed_step(&spectral_step, n);
+        let (tails, others): (Vec<usize>, Vec<usize>) =
+            (0..n).partition(|&i| on_tail(i) && near_one(-gradient[i].signum() * newton[i]));
+        let to_gain: f64 = tails.iter().map(|&i| gradient[i].abs()).sum();
+        let elsewhere: f64 = others.iter().map(|&i| (gradient[i] * newton[i]).abs()).sum();
+        if !(to_gain > self.tail_remainder && elsewhere <= self.tail_remainder) {
+            return None;
+        }
+        let share = self.tail_remainder / (3 * tails.len()) as f64;
+        let mut end = x + &newton;
+        for &i in &tails {
+            end[i] = x[i] - gradient[i].signum() * (gradient[i].abs() / share).ln().max(1.0);
+        }
+        let point = self.project_point(&end);
+        let step = &point - x;
+        let step_norm = step.dot(&step).sqrt();
+        let predicted_decrease =
+            tails.iter().map(|&i| -gradient[i].abs() * (-step[i].abs()).exp_m1()).sum::<f64>();
+        (step_norm.is_finite() && predicted_decrease > 0.0).then_some(ArcTrialCandidate {
             point,
             step,
             step_norm,
@@ -7895,6 +7959,10 @@ impl ArcCore {
         let mut consecutive_rejections = 0usize;
         // Length of the trial last refused at this iterate, infinite once a trial is accepted.
         let mut refused_step_norm = f64::INFINITY;
+        // The end of a tail is the same place from every iterate along it, so one refusal holds for
+        // the whole run. The cubic model learns nothing from that trial: neither `sigma` nor the
+        // length above belongs to it.
+        let mut tail_end_refused = false;
 
         'search: for k in 0..self.max_iterations {
             // The saturated-model verdict. Once `sigma` is pinned at `sigma_max`, an
@@ -8015,7 +8083,14 @@ impl ArcCore {
             // not hold back, comes out as long as before, and the objective is evaluated
             // again where it was just refused. The model is solved without the objective,
             // so `sigma` grows here until the step is short enough.
+            let tail_end = (!tail_end_refused)
+                .then(|| self.tail_end_trial(&x_k, &g_proj_k, h_model, &active))
+                .flatten();
+            let to_tail_end = tail_end.is_some();
             let (step, mut candidate) = loop {
+                if let Some(end) = tail_end {
+                    break (end.step.clone(), end);
+                }
                 let Some(step) = self.solve_arc_subproblem(
                     h_model,
                     &g_proj_k,
@@ -8103,6 +8178,10 @@ impl ArcCore {
                         None,
                         Some(self.sigma),
                     );
+                    if to_tail_end {
+                        tail_end_refused = true;
+                        continue 'search;
+                    }
                     refused_step_norm = candidate.step_norm;
                     // A step below the floor that the objective refuses is
                     // the floor verdict the unbanded path reports unevaluated.
@@ -8275,6 +8354,8 @@ impl ArcCore {
                 b_k = b_trial;
                 consecutive_rejections = 0;
                 refused_step_norm = f64::INFINITY;
+            } else if to_tail_end {
+                tail_end_refused = true;
             } else {
                 consecutive_rejections += 1;
                 refused_step_norm = s_norm;
@@ -8296,6 +8377,9 @@ impl ArcCore {
                 }
             }
 
+            if to_tail_end {
+                continue 'search;
+            }
             // Canonical ARC sigma update:
             // very successful -> decrease; successful -> keep; unsuccessful -> increase.
             if rho >= self.eta2 {
@@ -10931,6 +11015,24 @@ where
     /// See `NewtonTrustRegion::with_initial_sample`.
     pub fn with_initial_sample(mut self, x0: Array1<f64>, sample: SecondOrderSample) -> Self {
         self.core.initial_sample = Some((x0, sample));
+        self
+    }
+
+    /// Names the coordinates that are the logarithm of a strength: a smoothing parameter, a
+    /// variance, a ridge. Towards `λ = 0` and `λ = ∞` an objective built from `log(1 + λ/d)` and
+    /// `λ/(d + λ)` levels off like `e^{±log λ}`. Once such tails are all that is left, ARC goes to
+    /// their end in one step instead of one unit per evaluation.
+    ///
+    /// `coordinates` has one entry for each coordinate of the start. `remainder` is what may be
+    /// left to gain at that end, in the units of the objective; at 0 no such step is taken.
+    pub fn with_log_strengths(mut self, coordinates: Vec<bool>, remainder: f64) -> Self {
+        assert_eq!(
+            coordinates.len(),
+            self.core.x0.len(),
+            "one entry for each coordinate"
+        );
+        self.core.log_strengths = coordinates;
+        self.core.tail_remainder = remainder;
         self
     }
 
@@ -16652,6 +16754,98 @@ mod tests {
             .expect("recoverable ARC trial failures should trigger retries and recover");
         assert!((sol.final_point[0] - 1.0).abs() < 1e-6);
         assert!(gradient_norm(&sol) < 1e-6);
+    }
+
+    /// `½log(1 + λ) − ½log λ + 0.1·λ/(1 + λ)` in `log λ`, the restricted likelihood of one
+    /// penalized coefficient whose estimate is smaller than its error: the minimum is at
+    /// `λ = ∞`. The second coordinate is an ordinary quadratic coupled to nothing.
+    #[test]
+    fn arc_goes_to_the_end_of_a_tail_in_one_step() {
+        let criterion = |x: &Array1<f64>| {
+            let p = 1.0 / (1.0 + (-x[0]).exp());
+            let q = p * (1.0 - p);
+            let value = 0.5 * (-x[0]).exp().ln_1p() + 0.1 * p + 0.5 * x[1] * x[1];
+            let curvature = 0.5 * q + 0.1 * q * (1.0 - 2.0 * p);
+            (
+                value,
+                array![0.1 * q - 0.5 * (1.0 - p), x[1]],
+                array![[curvature, 0.0], [0.0, 1.0]],
+            )
+        };
+        let evaluations = |log_strength: bool| {
+            let bands = DecrementBands {
+                objective: 1e-13,
+                tolerance: 1e-6,
+                gradient: Array1::from_elem(2, 1e-14),
+                hessian: 1e-14,
+            };
+            let objective = BandedSecondOrder { inner: criterion, bands: Some(bands) };
+            let solution = super::Arc::new(array![0.0, 0.5], objective)
+                .with_bounds(Bounds::new(array![-30.0, -30.0], array![30.0, 30.0], 1e-9).unwrap())
+                .with_max_iterations(iters(100))
+                .with_log_strengths(vec![log_strength, false], 1e-6)
+                .run()
+                .expect("ARC ends on the tail");
+            assert!((solution.final_value - 0.1).abs() < 2e-6, "{solution:?}");
+            solution.func_evals
+        };
+        let (unit_steps, to_the_end) = (evaluations(false), evaluations(true));
+        assert!(to_the_end + 5 <= unit_steps, "{to_the_end} evaluations against {unit_steps}");
+    }
+
+    /// `e^{−x}` falls into a well at `x = 5.65` and a step of height 2 follows at `x = 12`. Out
+    /// there the slope vanishes as well, so the end of what looks like a tail is flat but higher:
+    /// it is refused, and the search goes on to the well as if it had never asked.
+    #[test]
+    fn arc_refuses_a_flat_end_that_is_higher() {
+        let criterion = |x: &Array1<f64>| {
+            let fall = (-x[0]).exp();
+            let s = 1.0 / (1.0 + (12.0 - x[0]).exp());
+            let q = s * (1.0 - s);
+            let curvature = fall + 2.0 * q * (1.0 - 2.0 * s);
+            (fall + 2.0 * s, array![2.0 * q - fall], array![[curvature]])
+        };
+        let search = |log_strength: bool| {
+            let bands = DecrementBands {
+                objective: 1e-13,
+                tolerance: 1e-6,
+                gradient: Array1::from_elem(1, 1e-14),
+                hessian: 1e-14,
+            };
+            let objective = BandedSecondOrder { inner: criterion, bands: Some(bands) };
+            super::Arc::new(array![3.0], objective)
+                .with_bounds(Bounds::new(array![-30.0], array![30.0], 1e-9).unwrap())
+                .with_max_iterations(iters(100))
+                .with_log_strengths(vec![log_strength], 1e-6)
+                .run()
+                .expect("ARC ends in the well")
+        };
+        let (without, with) = (search(false), search(true));
+        assert!((with.final_point[0] - 5.65).abs() < 0.05, "{with:?}");
+        assert_eq!(with.final_point, without.final_point);
+        assert_eq!(with.func_evals, without.func_evals + 1);
+    }
+
+    /// The step to the end waits until the tails are all that is left: not while another
+    /// coordinate moves, not where the model falls along one, and not for a coordinate nobody
+    /// named.
+    #[test]
+    fn arc_leaves_a_tail_alone_while_anything_else_is_left() {
+        let at_rest = |_: &Array1<f64>| (0.0, array![0.0, 0.0], Array2::<f64>::eye(2));
+        let trial = |named: bool, slope: f64, curvature: f64| {
+            let objective = BandedSecondOrder { inner: at_rest, bands: None };
+            let arc = super::Arc::new(array![2.0, 0.0], objective)
+                .with_log_strengths(vec![named, false], 1e-6);
+            let hessian = array![[1e-2, 0.0], [0.0, curvature]];
+            arc.core
+                .tail_end_trial(&array![2.0, 0.0], &array![-1e-2, slope], &hessian, &[false; 2])
+        };
+        let end = trial(true, 0.0, 1.0).expect("only the tail is left");
+        assert!((end.point[0] - (2.0 + 3e4_f64.ln())).abs() < 1e-12, "{}", end.point);
+        assert!((end.predicted_decrease - (1e-2 - 1e-6 / 3.0)).abs() < 1e-15);
+        for (named, slope, curvature) in [(true, 0.1, 1.0), (true, 0.0, -1.0), (false, 0.0, 1.0)] {
+            assert!(trial(named, slope, curvature).is_none(), "{named} {slope} {curvature}");
+        }
     }
 
     /// A flat ramp down to a well at `x = 1` and a plateau above everything right of it, on a
